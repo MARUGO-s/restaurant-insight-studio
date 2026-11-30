@@ -476,7 +476,10 @@ export default function App() {
         const report = result.report;
         ++reportRevision.current;
         setReports((items) => [report, ...items.filter((item) => item.id !== report.id)]);
+        historyOpener.current = null;
+        history.select(null);
         if (isMergedReport(report)) setReportFilter("merged");
+        else setReportFilter(filter => filter === "hermes" ? "all" : filter);
         setSelectedId(report.id); setTab("report"); setResearchExpanded(false);
         clearActiveRun(userId, run.runId); setActiveRun(null); setRunState(null); setRunNotice("");
       } else if (result.kind === "trashed" || result.kind === "deleted") {
