@@ -40,6 +40,7 @@ function loadComponent(file, extraSource = "") {
     if (Object.hasOwn(browserModules, name)) return browserModules[name];
     if (name === "./lib/costs") return loadComponent("lib/costs.ts");
     if (name === "./lib/remembered-login") return loadComponent("lib/remembered-login.ts");
+    if (name === "./CostsTabGate") return loadComponent("CostsTabGate.tsx");
     if (name === "./LoginForm") return loadComponent("LoginForm.tsx");
     if (name === "./MergeDialog") return loadComponent("MergeDialog.tsx");
     if (name === "./ReferenceFilesPage") return loadComponent("ReferenceFilesPage.tsx");
