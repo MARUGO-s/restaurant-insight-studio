@@ -197,6 +197,11 @@ html{scroll-behavior:smooth;scroll-padding-top:100px}body{min-width:320px}.app-s
 }
 
 
+.source-badge-hermes{background:#e9f1f4;color:#375664;border:1px solid #cbdde4}
+.history-row-hermes .history-item{border-left:3px solid #688e9c;padding-left:8px;border-radius:0 7px 7px 0}
+.history-message{padding:8px;font-size:11px;color:var(--muted)}
+.history-message button{background:none;border:0;color:var(--green);text-decoration:underline}
+
 /* Merged reports: navy/purple to distinguish from Grok Bot gold and app green */
 .source-badge-merged{background:#eceaf7;color:#3d3a6e;border:1px solid #c9c4e3}
 .history-row-merged .history-item{border-left:3px solid #4a4580;padding-left:8px;border-radius:0 7px 7px 0}

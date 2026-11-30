@@ -11,6 +11,7 @@ const root = path.resolve(__dirname, "..");
 const sourceRoot = path.join(root, "src");
 const noNetwork = () => { throw new Error("Network requests are disabled for this test"); };
 const browserModules = {
+  "./lib/useHermesHistory": { useHermesHistory: noNetwork }, // Unused in the standalone cost-page render.
   "./lib/api": { invoke: noNetwork },
   "./lib/supabase": { supabase: new Proxy({}, { get: noNetwork }) },
   "./StoreNameInput": {},

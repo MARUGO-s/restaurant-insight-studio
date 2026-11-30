@@ -18,6 +18,8 @@ import type { TrashItem } from "./ReportTrash";
 import { GeminiConnectionCheck, ProviderErrorDetails } from "./ProviderDiagnostics";
 import type { ProviderDiagnosticError } from "./ProviderDiagnostics";
 
+import { useHermesHistory } from "./lib/useHermesHistory";
+
 const HermesLibrary = lazy(() => import("./HermesLibrary"));
 
 type DirectPageReceipt = {
@@ -37,7 +39,7 @@ type Report = {
   selectedSites?: SiteTarget[]; researchFocus?: string; deletedAt?: string | null; agents: Agent[]; critique: string; critiqueSources: string[]; report: string; reportSources: string[]; followups: Followup[];
   source?: string; sourceUrl?: string | null; shared?: boolean; sourceReportIds?: string[];
 };
-type ReportFilter = "all" | "checker" | "app" | "merged";
+type ReportFilter = "all" | "checker" | "app" | "merged" | "hermes";
 function isSharedReport(report: { source?: string; shared?: boolean }) {
   return report.shared === true || report.source === "gourmet_checker";
 }
@@ -66,7 +68,7 @@ type CostEvent = {
 };
 type Health = { openai: boolean; gemini: boolean; xai: boolean };
 type Tab = "report" | "agents" | "critique";
-type Page = "analysis" | "costs" | "trash" | "references" | "hermes";
+type Page = "analysis" | "costs" | "trash" | "references";
 type TrashResult = { reports: Report[]; nextCursor?: string | null; total?: number };
 type ReportAction = "trash_report" | "restore_report" | "delete_report";
 type ReportState = { state: "active" | "trashed" | "deleted" | "missing"; report?: Report };
@@ -289,6 +291,7 @@ export default function App() {
   const [costError, setCostError] = useState("");
   const [page, setPage] = useState<Page>("analysis");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [reportsKnown, setReportsKnown] = useState(false);
   const [reportFilter, setReportFilter] = useState<ReportFilter>("all");
   const [mergeSelectedIds, setMergeSelectedIds] = useState<string[]>([]);
   const [mergeOpen, setMergeOpen] = useState(false);
@@ -331,6 +334,24 @@ export default function App() {
   const runMutation = useRef(false);
   const activePoll = useRef<{ runId: string; userId: string; controller: AbortController } | null>(null);
 
+  const history = useHermesHistory(session?.user.id, authEpoch.current);
+  const historyOpener = useRef<HTMLButtonElement | null>(null);
+  function closeIssue() {
+    const opener = historyOpener.current;
+    const issue = history.selected;
+    historyOpener.current = null;
+    history.select(null);
+    requestAnimationFrame(() => {
+      const target = opener?.isConnected ? opener : issue && document.getElementById(`weekly-issue-${issue.id}`);
+      target?.focus();
+    });
+  }
+  const showHermes = page === "analysis" && (reportFilter === "hermes" || !!history.selected);
+  function changeFilter(filter: ReportFilter) {
+    historyOpener.current = null;
+    history.select(null);
+    setReportFilter(filter);
+  }
   const selected = useMemo(() => reports.find((report) => report.id === selectedId) ?? reports[0] ?? null, [reports, selectedId]);
   const selectedSiteNames = [...SITE_OPTIONS.filter((site) => selectedSiteIds.includes(site.id)).map((site) => site.name), ...customSites.filter((site) => site.name.trim() && site.url.trim()).map((site) => site.name.trim())];
   const selectedSiteSummary = selectedSiteNames.length > 2 ? `${selectedSiteNames.slice(0, 2).join("・")} ほか${selectedSiteNames.length - 2}件` : selectedSiteNames.join("・");
@@ -344,13 +365,14 @@ export default function App() {
       ]);
       if (!current()) return;
       if (reportRevision.current === revision) {
+        setReportsKnown(true);
         setReports(result.reports.filter((report) => !report.deletedAt));
         setSelectedId((id) => result.reports.some((report) => report.id === id) ? id : result.reports[0]?.id ?? null);
       }
       setCosts(costResult.costs);
       try { const status = await invoke<{ configured: Health }>({ action: "health" }); if (current()) setHealth(status.configured); }
       catch { if (current()) setHealth({ openai: false, gemini: false, xai: false }); }
-    } catch (e) { if (current()) setError(e instanceof Error ? e.message : "Supabaseの分析APIに接続できません"); }
+    } catch (e) { if (current()) { setReportsKnown(false); setError(e instanceof Error ? e.message : "Supabaseの分析APIに接続できません"); } }
     finally { if (current()) setLoading(false); }
   }
   async function refreshTrash(append = false) {
@@ -482,7 +504,7 @@ export default function App() {
       ++reportRevision.current; reportMutation.current = false; runMutation.current = false;
       setTrashedReports([]); setTrashCount(0); setTrashCursor(null); setTrashLoading(false); setTrashError(""); setBusyReportId(null); setDeleteTarget(null); setReportNotice(null);
       activePoll.current?.controller.abort(); activePoll.current = null;
-      setReports([]); setCosts([]); setSelectedId(null); setActiveRun(null); setRunState(null); setRunNotice(""); setWorking(null); setPolling(false); setRetrying(false); setDiscoveringRun(!!nextUserId); setError("");
+      setReportsKnown(false); setReports([]); setCosts([]); setSelectedId(null); setActiveRun(null); setRunState(null); setRunNotice(""); setWorking(null); setPolling(false); setRetrying(false); setDiscoveringRun(!!nextUserId); setError("");
       setResearchFocus("");
       if (!nextUserId) { setLoading(false); return; }
       setLoading(true);
@@ -664,11 +686,18 @@ export default function App() {
   }
 
   const visibleReports = useMemo(() => {
+    if (reportFilter === "hermes") return [];
     if (reportFilter === "checker") return reports.filter((report) => reportKind(report) === "checker");
     if (reportFilter === "app") return reports.filter((report) => reportKind(report) === "app");
     if (reportFilter === "merged") return reports.filter(isMergedReport);
     return reports;
   }, [reports, reportFilter]);
+  const includeHermes = reportFilter === "all" || reportFilter === "hermes";
+  const savedRows = [
+    ...visibleReports.map(report => ({ kind: "report" as const, report, date: Date.parse(report.createdAt) })),
+    ...(includeHermes ? history.rows.map(issue => ({ kind: "hermes" as const, issue, date: Date.parse(issue.report_date) })) : []),
+  ].sort((a, b) => b.date - a.date); // Stable ties retain the server's revision / ID order.
+  const totalCount = !reportsKnown || history.count === null ? "—" : reports.length + history.count;
   const checkerCount = useMemo(() => reports.filter((report) => reportKind(report) === "checker").length, [reports]);
   const mergedCount = useMemo(() => reports.filter(isMergedReport).length, [reports]);
   const appCount = reports.length - checkerCount - mergedCount;
@@ -688,23 +717,35 @@ export default function App() {
     <aside className="sidebar">
       <a className="brand" href="#top"><span className="brand-mark">R</span><span><b>Restaurant</b><small>INSIGHT STUDIO</small></span></a>
       <div className="side-label">WORKSPACE</div>
-      <button className={`side-item ${page === "analysis" ? "active" : ""}`} onClick={() => setPage("analysis")}><span>◉</span>店舗分析</button>
+      <button className={`side-item ${page === "analysis" ? "active" : ""}`} onClick={() => { setPage("analysis"); if (reportFilter === "hermes") changeFilter("all"); else history.select(null); }}><span>◉</span>店舗分析</button>
       <button className={`side-item ${page === "costs" ? "active" : ""}`} onClick={() => { setPage("costs"); void refreshCosts(); }}><span>＄</span>API料金</button>
-      <button className={`side-item ${page === "hermes" ? "active" : ""}`} aria-current={page === "hermes" ? "page" : undefined} onClick={() => setPage("hermes")}><span aria-hidden="true">▤</span>Hermes</button>
       <button className={`side-item ${page === "references" ? "active" : ""}`} onClick={() => setPage("references")}><FileIcon/>参照ファイル</button>
       <button className={`side-item trash-nav ${page === "trash" ? "active" : ""}`} onClick={() => { setPage("trash"); void refreshTrash(); }}><TrashIcon/>ゴミ箱 <span className="trash-nav-count">{trashCount}</span></button>
-      {page === "analysis" && <><div className="side-label history-label">保存したレポート <span>{reports.length}</span></div>
+      {page === "analysis" && <><div className="side-label history-label">保存したレポート <span>{totalCount}</span></div>
       <div className="history-filters" role="tablist" aria-label="レポートの種類">
-        {([["all", "すべて", reports.length], ["checker", "Grok Bot", checkerCount], ["app", "アプリ", appCount], ["merged", "統合版", mergedCount]] as [ReportFilter, string, number][]).map(([id, label, count]) => (
-          <button key={id} type="button" role="tab" aria-selected={reportFilter === id} className={`history-filter ${reportFilter === id ? "active" : ""}`} onClick={() => setReportFilter(id)}>{label} <span>{count}</span></button>
+        {([["all", "すべて", totalCount], ["checker", "Grok Bot", reportsKnown ? checkerCount : "—"], ["app", "アプリ", reportsKnown ? appCount : "—"], ["merged", "統合版", reportsKnown ? mergedCount : "—"], ["hermes", "Hermes", history.count ?? "—"]] as [ReportFilter, string, number | string][]).map(([id, label, count]) => (
+          <button key={id} type="button" role="tab" aria-selected={reportFilter === id} className={`history-filter ${reportFilter === id ? "active" : ""}`} onClick={() => changeFilter(id)}>{label} <span>{count}</span></button>
         ))}
       </div>
       <div className="history-list">
-        {visibleReports.map((report) => <div className={`history-row history-row-${reportKind(report)}`} key={report.id}><button onClick={() => { setSelectedId(report.id); setTab("report"); }} className={`history-item ${selected?.id === report.id ? "selected" : ""}`}>
+        {savedRows.map(row => {
+          if (row.kind === "hermes") {
+            const { issue } = row;
+            return <div className="history-row history-row-hermes" key={`hermes:${issue.id}`}><button type="button" className={`history-item ${history.selected?.id === issue.id ? "selected" : ""}`} onClick={event => { historyOpener.current = event.currentTarget; history.select(issue); }}>
+              <span className="history-item-top"><b>{issue.store_name}</b><span className="source-badge source-badge-hermes">Hermes</span></span><small>{issue.report_date} · 第{issue.revision}版</small>
+            </button></div>;
+          }
+          const { report } = row;
+          return <div className={`history-row history-row-${reportKind(report)}`} key={report.id}><button onClick={() => { history.select(null); setSelectedId(report.id); setTab("report"); }} className={`history-item ${!showHermes && selected?.id === report.id ? "selected" : ""}`}>
           <span className="history-item-top"><b>{report.storeName}</b><ReportSourceBadge report={report} /></span><small>{dateLabel(report.createdAt)}</small>
-        </button>{!isSharedReport(report) && <button type="button" className="history-trash" title="ゴミ箱へ移動" aria-label={`${report.storeName} ${reportDate(report.createdAt)}をゴミ箱へ移動`} disabled={!!busyReportId || working === "question"} onClick={() => { void changeReport("trash_report", report); }}><TrashIcon/></button>}</div>)}
-        {!reports.length && <p className="muted history-empty">分析を実行すると、レポートがここに保存されます。</p>}
-        {!!reports.length && !visibleReports.length && <p className="muted history-empty">この条件のレポートはありません。</p>}
+        </button>{!isSharedReport(report) && <button type="button" className="history-trash" title="ゴミ箱へ移動" aria-label={`${report.storeName} ${reportDate(report.createdAt)}をゴミ箱へ移動`} disabled={!!busyReportId || working === "question"} onClick={() => { void changeReport("trash_report", report); }}><TrashIcon/></button>}</div>;
+        })}
+        {reportFilter === "all" && <>
+          {history.error ? <div className="history-message" role="status">Hermesの一覧を読み込めませんでした。<button type="button" onClick={history.retry}>再試行</button></div>
+            : history.loading ? <p className="muted history-empty" role="status">Hermesを読み込み中…</p>
+            : history.more && <button type="button" className="secondary-button" onClick={history.next}>Hermesをさらに読み込む</button>}
+        </>}
+        {!savedRows.length && (reportsKnown || reportFilter === "hermes") && (!includeHermes || (!history.loading && !history.error)) && <p className="muted history-empty">{reportFilter === "all" ? "分析を実行すると、レポートがここに保存されます。" : "この条件のレポートはありません。"}</p>}
       </div>
       {reports.length >= 2 && <button type="button" className="merge-launch" onClick={() => { setPage("analysis"); setMergeOpen(true); }}>同じ店舗のレポートを統合</button>}
       </>}
@@ -712,10 +753,10 @@ export default function App() {
     </aside>
 
     <main id="top" className="main-area">
-      <header className="topbar"><div><span className="eyebrow">RESTAURANT INTELLIGENCE</span><h1>{page === "hermes" ? "Hermes" : page === "costs" ? "API料金・利用量" : page === "trash" ? "ゴミ箱" : page === "references" ? "参照ファイル" : "店舗分析"}</h1></div><div className="account-chip"><span>{displayLoginId(session.user.email)}</span><button onClick={() => void supabase.auth.signOut()}>ログアウト</button></div></header>
+      <header className="topbar"><div><span className="eyebrow">RESTAURANT INTELLIGENCE</span><h1>{showHermes ? "Hermes" : page === "costs" ? "API料金・利用量" : page === "trash" ? "ゴミ箱" : page === "references" ? "参照ファイル" : "店舗分析"}</h1></div><div className="account-chip"><span>{displayLoginId(session.user.email)}</span><button onClick={() => void supabase.auth.signOut()}>ログアウト</button></div></header>
       {reportNotice && <div className={`report-action-notice ${reportNotice.uncertain ? "uncertain" : "success"}`} role="status"><span>{reportNotice.text}</span>{reportNotice.uncertain && <button type="button" disabled={!!busyReportId} onClick={() => { const id = currentUserId.current; if (id) void refresh(id, authEpoch.current); void refreshTrash(); }}>一覧を更新</button>}<button type="button" aria-label="通知を閉じる" onClick={() => setReportNotice(null)}>×</button></div>}
 
-      {page === "hermes" ? <Suspense fallback={<p role="status">週次レポートを読み込んでいます…</p>}><HermesLibrary key={`${session.user.id}:${authEpoch.current}`} ownerId={session.user.id}/></Suspense> : page === "costs" ? <CostPage key={session.user.id} reports={[...reports, ...trashedReports]} costs={costs} loading={costLoading} error={costError} onRefresh={refreshCosts} /> : page === "references" ? <ReferenceFilesPage userId={session.user.id} /> : page === "trash" ? <TrashPage reports={trashedReports} loading={trashLoading} busy={!!busyReportId || working === "question"} error={trashError} onRestore={(report) => { void changeReport("restore_report", report); }} onDelete={setDeleteTarget} onRefresh={() => { void refreshTrash(); }} hasMore={!!trashCursor} onLoadMore={() => { void refreshTrash(true); }}/> : <div className={`content-grid ${selected ? "has-report" : ""}`}>
+      {showHermes ? <Suspense fallback={<p role="status">週次レポートを読み込んでいます…</p>}><HermesLibrary key={`${session.user.id}:${authEpoch.current}`} ownerId={session.user.id} history={history} onBack={closeIssue}/></Suspense> : page === "costs" ? <CostPage key={session.user.id} reports={[...reports, ...trashedReports]} costs={costs} loading={costLoading} error={costError} onRefresh={refreshCosts} /> : page === "references" ? <ReferenceFilesPage userId={session.user.id} /> : page === "trash" ? <TrashPage reports={trashedReports} loading={trashLoading} busy={!!busyReportId || working === "question"} error={trashError} onRestore={(report) => { void changeReport("restore_report", report); }} onDelete={setDeleteTarget} onRefresh={() => { void refreshTrash(); }} hasMore={!!trashCursor} onLoadMore={() => { void refreshTrash(true); }}/> : <div className={`content-grid ${selected ? "has-report" : ""}`}>
         {selected && <div className="research-toolbar"><span>保存済みレポートを表示しています</span><button onClick={() => {
           if (!researchExpanded && selected) {
             setStoreName(selected.storeName); setStoreUrl(selected.storeUrl); setGroupName(selected.groupName ?? "");

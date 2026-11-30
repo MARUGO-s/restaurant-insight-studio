@@ -3,9 +3,7 @@ import { supabase } from "./lib/supabase";
 import { prepareHermesDocument } from "./lib/hermes-document";
 import "./hermes-library.css";
 
-type Issue = { id: string; store_slug: string; store_name: string; report_date: string; revision: number };
-const TABLE = "restaurant_insight_hermes_reports";
-const PAGE_SIZE = 16;
+import { HERMES_TABLE, type HermesHistory, type Issue } from "./lib/useHermesHistory";
 
 function IssueReader({ ownerId, issue, back }: { ownerId: string; issue: Issue; back: () => void }) {
   const [report, setReport] = useState<ReturnType<typeof prepareHermesDocument> | null>(null);
@@ -28,7 +26,7 @@ function IssueReader({ ownerId, issue, back }: { ownerId: string; issue: Issue; 
     async function load() {
       setFailed(false);
       try {
-        const { data, error } = await supabase.from(TABLE).select("report_html").eq("owner_id", ownerId).eq("id", issue.id).abortSignal(abort.signal).single();
+        const { data, error } = await supabase.from(HERMES_TABLE).select("report_html").eq("owner_id", ownerId).eq("id", issue.id).abortSignal(abort.signal).single();
         if (error || !data?.report_html) throw new Error();
         if (!abort.signal.aborted) setReport(prepareHermesDocument(data.report_html, [ownerId, issue.id]));
       } catch { if (!abort.signal.aborted) setFailed(true); }
@@ -44,53 +42,23 @@ function IssueReader({ ownerId, issue, back }: { ownerId: string; issue: Issue; 
   </section>;
 }
 
-// App keys this entire private subtree by its authenticated owner and auth epoch.
-export default function HermesLibrary({ ownerId }: { ownerId: string }) {
-  const [rows, setRows] = useState<Issue[]>([]);
-  const [offset, setOffset] = useState(0);
-  const [attempt, setAttempt] = useState(0);
-  const [more, setMore] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(false);
-  const [selected, setSelected] = useState<Issue | null>(null);
-  useEffect(() => {
-    const abort = new AbortController();
-    async function load() {
-      setLoading(true); setError(false);
-      try {
-        const { data, error } = await supabase.from(TABLE).select("id,store_slug,store_name,report_date,revision")
-          .eq("owner_id", ownerId).order("report_date", { ascending: false }).order("revision", { ascending: false })
-          .order("id").range(offset, offset + PAGE_SIZE).abortSignal(abort.signal);
-        if (error || !data) throw new Error();
-        if (abort.signal.aborted) return;
-        setMore(data.length > PAGE_SIZE);
-        setRows(old => {
-          const merged = new Map((offset ? old : []).map(row => [row.id, row]));
-          for (const row of data.slice(0, PAGE_SIZE)) merged.set(row.id, row);
-          return [...merged.values()];
-        });
-      } catch { if (!abort.signal.aborted) setError(true); }
-      finally { if (!abort.signal.aborted) setLoading(false); }
-    }
-    void load();
-    return () => abort.abort();
-  }, [ownerId, offset, attempt]);
-
+export default function HermesLibrary({ ownerId, history, onBack }: { ownerId: string; history: HermesHistory; onBack: () => void }) {
+  const { rows, selected, loading, error, more, select, next, retry } = history;
   const groups = new Map<string, Issue[]>();
   for (const row of rows) {
     if (!groups.has(row.store_slug)) groups.set(row.store_slug, []);
     groups.get(row.store_slug)!.push(row);
   }
-  if (selected) return <IssueReader key={selected.id} ownerId={ownerId} issue={selected} back={() => setSelected(null)} />;
+  if (selected) return <IssueReader key={selected.id} ownerId={ownerId} issue={selected} back={onBack} />;
   return <section className="hermes-library">
     <header><span className="eyebrow">HERMES / WEEKLY LIBRARY</span><h2>週次レポート</h2><p>店舗ごとに、読みたい日付と版を選んでください。</p></header>
     <div className="hermes-groups">{[...groups].map(([slug, issues]) => <section role="group" aria-label={issues[0].store_name} className="hermes-card panel" key={slug}>
       <header><span className="panel-kicker">STORE ARCHIVE</span><h3>{issues[0].store_name}</h3></header>
-      <div className="hermes-issues">{issues.map(issue => <button type="button" key={issue.id} onClick={() => setSelected(issue)}><time dateTime={issue.report_date}>{issue.report_date}</time><span>第{issue.revision}版</span><b aria-hidden="true">›</b></button>)}</div>
+      <div className="hermes-issues">{issues.map(issue => <button type="button" key={issue.id} id={`weekly-issue-${issue.id}`} onClick={() => select(issue)}><time dateTime={issue.report_date}>{issue.report_date}</time><span>第{issue.revision}版</span><b aria-hidden="true">›</b></button>)}</div>
     </section>)}</div>
     {loading && <p role="status">一覧を読み込んでいます…</p>}
-    {error && <div role="alert">一覧を読み込めませんでした。 <button type="button" className="secondary-button" onClick={() => setAttempt(a => a + 1)}>再試行</button></div>}
+    {error && <div role="alert">一覧を読み込めませんでした。 <button type="button" className="secondary-button" onClick={retry}>再試行</button></div>}
     {!loading && !error && !rows.length && <p className="hermes-empty panel">このアカウントの週次レポートはまだありません。</p>}
-    {!loading && !error && more && <button className="secondary-button" type="button" onClick={() => setOffset(o => o + PAGE_SIZE)}>さらに読み込む</button>}
+    {!loading && !error && more && <button className="secondary-button" type="button" onClick={next}>さらに読み込む</button>}
   </section>;
 }
