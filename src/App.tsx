@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { costExplanation, formatYenEstimate, usdJpyReference } from "./lib/costs";
 import { StoreNameInput, officialStoreUrl, STORE_CATALOG } from "./StoreNameInput";
 import { groupReportsByStore, officialDisplayName, officialDisplayUrl, storeIdentityKey } from "./lib/store-identity";
@@ -17,6 +17,8 @@ import { FileIcon, ReferenceFilesPage } from "./ReferenceFilesPage";
 import type { TrashItem } from "./ReportTrash";
 import { GeminiConnectionCheck, ProviderErrorDetails } from "./ProviderDiagnostics";
 import type { ProviderDiagnosticError } from "./ProviderDiagnostics";
+
+const HermesLibrary = lazy(() => import("./HermesLibrary"));
 
 type DirectPageReceipt = {
   kind: "official" | "tabelog-store" | "tabelog-courses" | "tabelog-course-detail" | "google-maps";
@@ -64,7 +66,7 @@ type CostEvent = {
 };
 type Health = { openai: boolean; gemini: boolean; xai: boolean };
 type Tab = "report" | "agents" | "critique";
-type Page = "analysis" | "costs" | "trash" | "references";
+type Page = "analysis" | "costs" | "trash" | "references" | "hermes";
 type TrashResult = { reports: Report[]; nextCursor?: string | null; total?: number };
 type ReportAction = "trash_report" | "restore_report" | "delete_report";
 type ReportState = { state: "active" | "trashed" | "deleted" | "missing"; report?: Report };
@@ -688,6 +690,7 @@ export default function App() {
       <div className="side-label">WORKSPACE</div>
       <button className={`side-item ${page === "analysis" ? "active" : ""}`} onClick={() => setPage("analysis")}><span>◉</span>店舗分析</button>
       <button className={`side-item ${page === "costs" ? "active" : ""}`} onClick={() => { setPage("costs"); void refreshCosts(); }}><span>＄</span>API料金</button>
+      <button className={`side-item ${page === "hermes" ? "active" : ""}`} aria-current={page === "hermes" ? "page" : undefined} onClick={() => setPage("hermes")}><span aria-hidden="true">▤</span>Hermes</button>
       <button className={`side-item ${page === "references" ? "active" : ""}`} onClick={() => setPage("references")}><FileIcon/>参照ファイル</button>
       <button className={`side-item trash-nav ${page === "trash" ? "active" : ""}`} onClick={() => { setPage("trash"); void refreshTrash(); }}><TrashIcon/>ゴミ箱 <span className="trash-nav-count">{trashCount}</span></button>
       {page === "analysis" && <><div className="side-label history-label">保存したレポート <span>{reports.length}</span></div>
@@ -709,10 +712,10 @@ export default function App() {
     </aside>
 
     <main id="top" className="main-area">
-      <header className="topbar"><div><span className="eyebrow">RESTAURANT INTELLIGENCE</span><h1>{page === "costs" ? "API料金・利用量" : page === "trash" ? "ゴミ箱" : page === "references" ? "参照ファイル" : "店舗分析"}</h1></div><div className="account-chip"><span>{displayLoginId(session.user.email)}</span><button onClick={() => void supabase.auth.signOut()}>ログアウト</button></div></header>
+      <header className="topbar"><div><span className="eyebrow">RESTAURANT INTELLIGENCE</span><h1>{page === "hermes" ? "Hermes" : page === "costs" ? "API料金・利用量" : page === "trash" ? "ゴミ箱" : page === "references" ? "参照ファイル" : "店舗分析"}</h1></div><div className="account-chip"><span>{displayLoginId(session.user.email)}</span><button onClick={() => void supabase.auth.signOut()}>ログアウト</button></div></header>
       {reportNotice && <div className={`report-action-notice ${reportNotice.uncertain ? "uncertain" : "success"}`} role="status"><span>{reportNotice.text}</span>{reportNotice.uncertain && <button type="button" disabled={!!busyReportId} onClick={() => { const id = currentUserId.current; if (id) void refresh(id, authEpoch.current); void refreshTrash(); }}>一覧を更新</button>}<button type="button" aria-label="通知を閉じる" onClick={() => setReportNotice(null)}>×</button></div>}
 
-      {page === "costs" ? <CostPage key={session.user.id} reports={[...reports, ...trashedReports]} costs={costs} loading={costLoading} error={costError} onRefresh={refreshCosts} /> : page === "references" ? <ReferenceFilesPage userId={session.user.id} /> : page === "trash" ? <TrashPage reports={trashedReports} loading={trashLoading} busy={!!busyReportId || working === "question"} error={trashError} onRestore={(report) => { void changeReport("restore_report", report); }} onDelete={setDeleteTarget} onRefresh={() => { void refreshTrash(); }} hasMore={!!trashCursor} onLoadMore={() => { void refreshTrash(true); }}/> : <div className={`content-grid ${selected ? "has-report" : ""}`}>
+      {page === "hermes" ? <Suspense fallback={<p role="status">週次レポートを読み込んでいます…</p>}><HermesLibrary key={`${session.user.id}:${authEpoch.current}`} ownerId={session.user.id}/></Suspense> : page === "costs" ? <CostPage key={session.user.id} reports={[...reports, ...trashedReports]} costs={costs} loading={costLoading} error={costError} onRefresh={refreshCosts} /> : page === "references" ? <ReferenceFilesPage userId={session.user.id} /> : page === "trash" ? <TrashPage reports={trashedReports} loading={trashLoading} busy={!!busyReportId || working === "question"} error={trashError} onRestore={(report) => { void changeReport("restore_report", report); }} onDelete={setDeleteTarget} onRefresh={() => { void refreshTrash(); }} hasMore={!!trashCursor} onLoadMore={() => { void refreshTrash(true); }}/> : <div className={`content-grid ${selected ? "has-report" : ""}`}>
         {selected && <div className="research-toolbar"><span>保存済みレポートを表示しています</span><button onClick={() => {
           if (!researchExpanded && selected) {
             setStoreName(selected.storeName); setStoreUrl(selected.storeUrl); setGroupName(selected.groupName ?? "");
