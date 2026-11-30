@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { costExplanation, formatYenEstimate, usdJpyReference } from "./lib/costs";
 import { StoreNameInput, officialStoreUrl, STORE_CATALOG } from "./StoreNameInput";
 import { groupReportsByStore, officialDisplayName, officialDisplayUrl, storeIdentityKey } from "./lib/store-identity";
@@ -6,6 +7,7 @@ import { normalizeMergeSites } from "../supabase/functions/restaurant-analysis/m
 import type { FormEvent } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { displayLoginId, loginEmailFromId, supabase } from "./lib/supabase";
+import { CostsTabGate } from "./CostsTabGate";
 import { LoginForm } from "./LoginForm";
 import { MergeDialog } from "./MergeDialog";
 import { clearRememberedLogin, loadRememberedLogin, offerBrowserPasswordSave, rememberedLoginMatches, saveRememberedLogin } from "./lib/remembered-login";
@@ -276,6 +278,28 @@ function CostPage({ reports, costs, loading, error, onRefresh }: { reports: Repo
   </section>;
 }
 
+// Only mounted inside a verified CostsTabGate. Each visit owns its data and requests.
+function VerifiedCosts({ reports, revision, isCurrent }: { reports: Report[]; revision: number; isCurrent: () => boolean }) {
+  const [costs, setCosts] = useState<CostEvent[] | null>(null);
+  const [loading, setLoading] = useState(true), [error, setError] = useState("");
+  const mounted = useRef(false), request = useRef(0);
+  useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false; ++request.current; }; }, []);
+  const refresh = useCallback(async (reconcile = false) => {
+    if (!mounted.current || !isCurrent()) return;
+    const id = ++request.current;
+    const current = () => mounted.current && isCurrent() && request.current === id;
+    setLoading(true); setError("");
+    try {
+      const result = await invoke<{ costs: CostEvent[] }>({ action: "costs", reconcile });
+      if (current()) setCosts(result.costs);
+    } catch (e) { if (current()) setError(e instanceof Error ? e.message : "料金履歴を読み込めませんでした"); }
+    finally { if (current()) setLoading(false); }
+  }, [isCurrent]);
+  useEffect(() => { void refresh(); }, [refresh, revision]);
+  if (!costs) return <section className="cost-page">{error ? <><p role="alert">{error}</p><button className="secondary-button" onClick={() => void refresh()}>料金履歴を再読み込み</button></> : <p role="status">利用量を読み込んでいます…</p>}</section>;
+  return <CostPage reports={reports} costs={costs} loading={loading} error={error} onRefresh={refresh}/>;
+}
+
 export default function App() {
   const [reports, setReports] = useState<Report[]>([]);
   const [trashedReports, setTrashedReports] = useState<Report[]>([]);
@@ -286,9 +310,9 @@ export default function App() {
   const [busyReportId, setBusyReportId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TrashItem | null>(null);
   const [reportNotice, setReportNotice] = useState<{ uncertain: boolean; text: string } | null>(null);
-  const [costs, setCosts] = useState<CostEvent[]>([]);
-  const [costLoading, setCostLoading] = useState(false);
-  const [costError, setCostError] = useState("");
+  const [costRevision, setCostRevision] = useState(0);
+  const [costEntry, setCostEntry] = useState(0);
+  const previousPage = useRef<Exclude<Page, "costs">>("analysis");
   const [page, setPage] = useState<Page>("analysis");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [reportsKnown, setReportsKnown] = useState(false);
@@ -302,6 +326,7 @@ export default function App() {
   const [rememberLogin, setRememberLogin] = useState(() => !!loadRememberedLogin());
   const [hasRememberedLogin, setHasRememberedLogin] = useState(() => !!loadRememberedLogin());
   const [signingIn, setSigningIn] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const [health, setHealth] = useState<Health>({ openai: false, gemini: false, xai: false });
   const [storeName, setStoreName] = useState("マルゴ四谷");
   const [storeUrl, setStoreUrl] = useState(() => officialStoreUrl("マルゴ四谷"));
@@ -334,6 +359,17 @@ export default function App() {
   const runMutation = useRef(false);
   const activePoll = useRef<{ runId: string; userId: string; controller: AbortController } | null>(null);
 
+  // A back/forward-cached document does not unmount. Clear the visit before it freezes.
+  useLayoutEffect(() => {
+    if (page !== "costs") return;
+    const leave = (event: PageTransitionEvent) => {
+      if (event.persisted) flushSync(() => setCostEntry(value => value + 1));
+    };
+    window.addEventListener("pagehide", leave);
+    return () => window.removeEventListener("pagehide", leave);
+  }, [page]);
+  const owner = session?.user.id, epoch = authEpoch.current;
+  const isCurrentCostSession = useCallback(() => !!owner && currentUserId.current === owner && authEpoch.current === epoch, [owner, epoch]);
   const history = useHermesHistory(session?.user.id, authEpoch.current);
   const historyOpener = useRef<HTMLButtonElement | null>(null);
   function closeIssue() {
@@ -359,17 +395,13 @@ export default function App() {
     const current = () => currentUserId.current === userId && authEpoch.current === epoch;
     const revision = reportRevision.current;
     try {
-      const [result, costResult] = await Promise.all([
-        invoke<{ reports: Report[] }>({ action: "list" }),
-        invoke<{ costs: CostEvent[] }>({ action: "costs" }),
-      ]);
+      const result = await invoke<{ reports: Report[] }>({ action: "list" });
       if (!current()) return;
       if (reportRevision.current === revision) {
         setReportsKnown(true);
         setReports(result.reports.filter((report) => !report.deletedAt));
         setSelectedId((id) => result.reports.some((report) => report.id === id) ? id : result.reports[0]?.id ?? null);
       }
-      setCosts(costResult.costs);
       try { const status = await invoke<{ configured: Health }>({ action: "health" }); if (current()) setHealth(status.configured); }
       catch { if (current()) setHealth({ openai: false, gemini: false, xai: false }); }
     } catch (e) { if (current()) { setReportsKnown(false); setError(e instanceof Error ? e.message : "Supabaseの分析APIに接続できません"); } }
@@ -440,19 +472,10 @@ export default function App() {
       }
       setReportNotice({ uncertain: false, text: action === "trash_report" ? "ゴミ箱に移動しました。ゴミ箱から復元できます。" : action === "restore_report" ? "レポートを復元しました。保存したレポートから開けます。" : "レポートを完全に削除しました。API料金の履歴は残っています。" });
       void refreshTrash();
-      if (action === "delete_report") void refreshCosts();
+      if (action === "delete_report") setCostRevision(value => value + 1);
     } finally {
       if (current()) { reportMutation.current = false; setBusyReportId(null); setDeleteTarget(null); }
     }
-  }
-  async function refreshCosts(reconcile = false) {
-    const userId = currentUserId.current, epoch = authEpoch.current;
-    const current = () => userId && currentUserId.current === userId && authEpoch.current === epoch;
-    if (!userId) return;
-    setCostLoading(true); setCostError("");
-    try { const result = await invoke<{ costs: CostEvent[] }>({ action: "costs", reconcile }); if (current()) setCosts(result.costs); }
-    catch (e) { if (current()) setCostError(e instanceof Error ? e.message : "料金履歴を読み込めませんでした"); }
-    finally { if (current()) setCostLoading(false); }
   }
   async function completeAnalysisRun(run: ActiveRun, userId: string) {
     if (currentUserId.current !== userId) return;
@@ -487,7 +510,7 @@ export default function App() {
         setRunNotice(result.kind === "trashed" ? "この解析のレポートはゴミ箱に移動されています。" : "この解析のレポートは完全に削除されています。");
         ++reportRevision.current; void refresh(userId, authEpoch.current); void refreshTrash();
       }
-      void refreshCosts();
+      setCostRevision(value => value + 1);
     } catch {
       if (current()) setRunNotice("現在の進行状況を確認できません。解析IDは保存されています。「進行状況を再確認」から続きを確認できます。");
     }
@@ -507,7 +530,7 @@ export default function App() {
       ++reportRevision.current; reportMutation.current = false; runMutation.current = false;
       setTrashedReports([]); setTrashCount(0); setTrashCursor(null); setTrashLoading(false); setTrashError(""); setBusyReportId(null); setDeleteTarget(null); setReportNotice(null);
       activePoll.current?.controller.abort(); activePoll.current = null;
-      setReportsKnown(false); setReports([]); setCosts([]); setSelectedId(null); setActiveRun(null); setRunState(null); setRunNotice(""); setWorking(null); setPolling(false); setRetrying(false); setDiscoveringRun(!!nextUserId); setError("");
+      setReportsKnown(false); setReports([]); setSelectedId(null); setActiveRun(null); setRunState(null); setRunNotice(""); setWorking(null); setPolling(false); setRetrying(false); setDiscoveringRun(!!nextUserId); setError("");
       setResearchFocus("");
       if (!nextUserId) { setLoading(false); return; }
       setLoading(true);
@@ -537,6 +560,12 @@ export default function App() {
     return () => { alive = false; subscription.unsubscribe(); activePoll.current?.controller.abort(); activePoll.current = null; currentUserId.current = null; authEpoch.current += 1; };
   }, []);
 
+  async function signOut() {
+    // Revoke this visit immediately, even if signing out takes time or fails.
+    setSigningOut(true);
+    if (page === "costs") setPage("analysis");
+    try { await supabase.auth.signOut(); } finally { setSigningOut(false); }
+  }
   function clearSavedLogin() {
     clearRememberedLogin();
     setRememberLogin(false);
@@ -683,7 +712,7 @@ export default function App() {
       const result = await invoke<{ followup: Followup }>({ action: "question", reportId, question: question.trim() });
       if (!current()) return;
       setReports((items) => items.map((item) => item.id === reportId ? { ...item, followups: [...item.followups, result.followup] } : item)); setQuestion("");
-      void refreshCosts();
+      setCostRevision(value => value + 1);
     } catch (e) { if (current()) setError(e instanceof Error ? e.message : "回答を取得できませんでした"); }
     finally { if (current()) setWorking(null); }
   }
@@ -721,7 +750,7 @@ export default function App() {
       <a className="brand" href="#top"><span className="brand-mark">R</span><span><b>Restaurant</b><small>INSIGHT STUDIO</small></span></a>
       <div className="side-label">WORKSPACE</div>
       <button className={`side-item ${page === "analysis" ? "active" : ""}`} onClick={() => { setPage("analysis"); if (reportFilter === "hermes") changeFilter("all"); else history.select(null); }}><span>◉</span>店舗分析</button>
-      <button className={`side-item ${page === "costs" ? "active" : ""}`} onClick={() => { setPage("costs"); void refreshCosts(); }}><span>＄</span>API料金</button>
+      <button className={`side-item ${page === "costs" ? "active" : ""}`} disabled={signingOut} onClick={() => { if (page !== "costs") previousPage.current = page; setCostEntry(value => value + 1); setPage("costs"); }}><span>＄</span>API料金</button>
       <button className={`side-item ${page === "references" ? "active" : ""}`} onClick={() => setPage("references")}><FileIcon/>参照ファイル</button>
       <button className={`side-item trash-nav ${page === "trash" ? "active" : ""}`} onClick={() => { setPage("trash"); void refreshTrash(); }}><TrashIcon/>ゴミ箱 <span className="trash-nav-count">{trashCount}</span></button>
       {page === "analysis" && <><div className="side-label history-label">保存したレポート <span>{totalCount}</span></div>
@@ -756,10 +785,10 @@ export default function App() {
     </aside>
 
     <main id="top" className="main-area">
-      <header className="topbar"><div><span className="eyebrow">RESTAURANT INTELLIGENCE</span><h1>{showHermes ? "Hermes" : page === "costs" ? "API料金・利用量" : page === "trash" ? "ゴミ箱" : page === "references" ? "参照ファイル" : "店舗分析"}</h1></div><div className="account-chip"><span>{displayLoginId(session.user.email)}</span><button onClick={() => void supabase.auth.signOut()}>ログアウト</button></div></header>
+      <header className="topbar"><div><span className="eyebrow">RESTAURANT INTELLIGENCE</span><h1>{showHermes ? "Hermes" : page === "costs" ? "API料金・利用量" : page === "trash" ? "ゴミ箱" : page === "references" ? "参照ファイル" : "店舗分析"}</h1></div><div className="account-chip"><span>{displayLoginId(session.user.email)}</span><button disabled={signingOut} onClick={() => void signOut()}>ログアウト</button></div></header>
       {reportNotice && <div className={`report-action-notice ${reportNotice.uncertain ? "uncertain" : "success"}`} role="status"><span>{reportNotice.text}</span>{reportNotice.uncertain && <button type="button" disabled={!!busyReportId} onClick={() => { const id = currentUserId.current; if (id) void refresh(id, authEpoch.current); void refreshTrash(); }}>一覧を更新</button>}<button type="button" aria-label="通知を閉じる" onClick={() => setReportNotice(null)}>×</button></div>}
 
-      {showHermes ? <Suspense fallback={<p role="status">週次レポートを読み込んでいます…</p>}><HermesLibrary key={`${session.user.id}:${authEpoch.current}`} ownerId={session.user.id} history={history} onBack={closeIssue}/></Suspense> : page === "costs" ? <CostPage key={session.user.id} reports={[...reports, ...trashedReports]} costs={costs} loading={costLoading} error={costError} onRefresh={refreshCosts} /> : page === "references" ? <ReferenceFilesPage userId={session.user.id} /> : page === "trash" ? <TrashPage reports={trashedReports} loading={trashLoading} busy={!!busyReportId || working === "question"} error={trashError} onRestore={(report) => { void changeReport("restore_report", report); }} onDelete={setDeleteTarget} onRefresh={() => { void refreshTrash(); }} hasMore={!!trashCursor} onLoadMore={() => { void refreshTrash(true); }}/> : <div className={`content-grid ${selected ? "has-report" : ""}`}>
+      {showHermes ? <Suspense fallback={<p role="status">週次レポートを読み込んでいます…</p>}><HermesLibrary key={`${session.user.id}:${authEpoch.current}`} ownerId={session.user.id} history={history} onBack={closeIssue}/></Suspense> : page === "costs" ? <CostsTabGate key={`${session.user.id}:${epoch}:${costEntry}`} isCurrent={isCurrentCostSession} onCancel={() => setPage(previousPage.current)}><VerifiedCosts reports={[...reports, ...trashedReports]} revision={costRevision} isCurrent={isCurrentCostSession}/></CostsTabGate> : page === "references" ? <ReferenceFilesPage userId={session.user.id} /> : page === "trash" ? <TrashPage reports={trashedReports} loading={trashLoading} busy={!!busyReportId || working === "question"} error={trashError} onRestore={(report) => { void changeReport("restore_report", report); }} onDelete={setDeleteTarget} onRefresh={() => { void refreshTrash(); }} hasMore={!!trashCursor} onLoadMore={() => { void refreshTrash(true); }}/> : <div className={`content-grid ${selected ? "has-report" : ""}`}>
         {selected && <div className="research-toolbar"><span>保存済みレポートを表示しています</span><button onClick={() => {
           if (!researchExpanded && selected) {
             setStoreName(selected.storeName); setStoreUrl(selected.storeUrl); setGroupName(selected.groupName ?? "");

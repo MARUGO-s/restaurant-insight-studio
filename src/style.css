@@ -289,6 +289,9 @@ html{scroll-behavior:smooth;scroll-padding-top:100px}body{min-width:320px}.app-s
 .reference-used{margin:0 0 16px;padding:12px 14px;border:1px solid #e4e9df;border-radius:8px;background:#f7f9f5}
 .reference-used summary{cursor:pointer;font-size:12px;font-weight:700;color:#344a3b}
 .reference-used ul{margin:8px 0 0;padding:0 0 0 18px;font-size:11px;line-height:1.8;color:#5a655c}
+.costs-tab-gate{width:min(420px,calc(100% - 32px));margin:24px auto}
+.costs-tab-gate h2{margin-top:0}
+.costs-tab-gate .secondary-button{width:100%;margin-top:8px}
 .analysis-reference-note{font-size:11px;line-height:1.7;color:#626960;margin:0 0 12px}
 @media(max-width:800px){
   .reference-page{padding:21px 16px 36px}
