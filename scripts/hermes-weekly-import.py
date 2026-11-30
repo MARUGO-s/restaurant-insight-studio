@@ -299,6 +299,11 @@ class PrivateCopy(HTMLParser):
             self.counts[tag] = self.counts.get(tag, 0) + 1
             self.stack.append((tag, ident))
 
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in self.VOID:
+            self.handle_endtag(tag)
+
     def handle_endtag(self, tag):
         check(self.stack and tag == self.stack[-1][0], 'unbalanced HTML')
         self.stack.pop()

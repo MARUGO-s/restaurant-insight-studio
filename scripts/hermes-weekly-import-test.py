@@ -46,6 +46,14 @@ class ReportTests(unittest.TestCase):
         for expected in (IMAGE, 'href="#reviewsFull"', 'href="https://sushi-koruri.com/"', '東京', '写真'):
             self.assertIn(expected, one['html'])
 
+    def test_self_closing_void_tags_preserve_canonical_bytes(self):
+        normal = sample().replace('<title>', '<meta charset="utf-8"><title>').replace('</nav>', '</nav><hr>')
+        slash = normal.replace('<br>', '<br/>').replace('<hr>', '<hr />').replace('alt="写真">', 'alt="写真" />').replace('charset="utf-8">', 'charset="utf-8"/>')
+        self.assertEqual(self.mod.prepare(SLUG, DATE, normal.encode()), self.mod.prepare(SLUG, DATE, slash.encode()))
+        for invalid in ('<br></br>', '<script/>', '<img src="https://invalid.example/img"/>'):
+            with self.subTest(invalid=invalid), self.assertRaises(self.mod.Refused):
+                self.mod.prepare(SLUG, DATE, normal.replace('<hr>', invalid).encode())
+
     def test_refuses_misbound_incomplete_or_active_reports(self):
         for old, new in [(LABEL, 'another branch'), (DATE, '2026-12-01'),
                          ('id="changes"', 'id="misnamed"'), ('href="#x"', 'href="#bad"'),
