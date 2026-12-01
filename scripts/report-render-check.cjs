@@ -16,6 +16,59 @@ const render=(component,props)=>renderToStaticMarkup(React.createElement(compone
 // Synthetic defaults make this check reproducible without user data or API calls.
 const titles=['調査範囲','現状と強み','掲載監査','コース・メニュー','PR文・写真','口コミ・X','競合比較','反証と確認','実行手順','30日間の計画と観測する指標'];
 const fixture={overallAssessment:'表示検証用の総合評価',keyMessage:'根拠と改善手順を確認します。',keyFindings:[{title:'表示差を確認する',severity:'medium',issue:'案内の意味が異なる',evidence:'公開情報の表示例',action:'現場に確認する',sources:['https://example.com/a']}],strengths:['具体的な利用場面'],limitations:['非公開データは未提供'],detailedReport:'詳細の導入',actionPlan:Array.from({length:5},(_,i)=>({priority:i===0?'P0':'P1',action:`検証用の施策${i+1}`,reason:'表示された根拠',timing:'確認後',effort:'小'})),detailSections:titles.map((title,i)=>({title:`${i+1}. ${title}`,body:`内容を省略しない確認用の本文${i+1}。\n\n追加の根拠と反例。`,columns:['項目','内容'],rows:[['確認事項','確認した内容']],sources:['https://example.com/a']}))};
+// Only explicit, validated chart data replaces the plain-text fallback list.
+const chartSection = {title:'検証用の図',body:'最初の説明。\n\n追加の説明。\n\n・旧表示の行\n・別の行',sources:['https://example.org/source']};
+const renderChart = (chart, section={}) => render(IntegratedReport,{text:JSON.stringify({keyFindings:[],detailSections:[{...chartSection,...section,chart}]})});
+const rowsOf = values => values.map((value,i) => ({label:`区分${i+1}`,value}));
+const distribution = {kind:'distribution',denominator:40,rows:rowsOf([18,0,7,1,3,4,2,2,3])};
+const distributionHtml = renderChart(distribution);
+const classCount = (html,name) => [...html.matchAll(/class="([^"]+)"/g)].filter(match=>match[1].split(' ').includes(name)).length;
+assert.equal(classCount(distributionHtml,'aligned-chart'),1,'valid structured distribution renders a chart');
+assert.equal(classCount(distributionHtml,'chart-track'),9);
+assert.equal(classCount(distributionHtml,'chart-fill'),9);
+for (const expected of ['人数','割合','45.0%','width:90%','width:0%','chart-peak','href="https://example.org/source"']) assert(distributionHtml.includes(expected),expected);
+assert.deepEqual([...distributionHtml.matchAll(/class="chart-tick"[^>]*>(\d+)</g)].map(match=>+match[1]),[0,5,10,15,20]);
+assert(distributionHtml.indexOf('最初の説明。') < distributionHtml.indexOf('追加の説明。'));
+assert(distributionHtml.indexOf('追加の説明。') < distributionHtml.indexOf('aligned-chart'));
+assert(distributionHtml.indexOf('aligned-chart') < distributionHtml.indexOf('class="source-list"'));
+assert(!distributionHtml.includes('旧表示の行'));
+const scoreHtml = renderChart({kind:'scores',rows:[{label:'<b>検証</b>',value:2.5},{label:'別項目',value:5}]});
+assert.equal(classCount(scoreHtml,'aligned-chart'),1,'structured scores use a fixed scale');
+for (const text of ['2.50点','5.00点','width:50%','&lt;b&gt;検証&lt;/b&gt;']) assert(scoreHtml.includes(text),text);
+assert.deepEqual([...scoreHtml.matchAll(/class="chart-tick"[^>]*>(\d+)</g)].map(match=>+match[1]),[0,1,2,3,4,5]);
+for (const [kind,unit] of [['topics','件'],['photos','枚']]) {
+  const html = renderChart({kind,denominator:20,rows:rowsOf([12,11])}); // Subscribers may select more than one topic.
+  assert.equal(classCount(html,'chart-track'),2,kind);
+  for (const text of [`12${unit}`,`20${unit}`,'60.0%','55.0%']) assert(html.includes(text),text);
+}
+assert(renderChart({kind:'scores',rows:[{label:'追加精度',value:3.456}]}).includes('3.456点'),'the numeric column retains source precision beyond two decimal places');
+const spendHtml = renderChart({kind:'spend',rows:[{label:'帯A',value:1,secondary:4},{label:'帯B',value:3,secondary:0}]});
+assert.equal(classCount(spendHtml,'chart-track'),4,'each spend range plots both series');
+assert.equal(classCount(spendHtml,'chart-fill'),4);
+assert.equal(classCount(spendHtml,'chart-night'),2);
+for (const text of ['昼 1','夜 4','昼 3','夜 0','width:25%','width:100%','width:75%','width:0%']) assert(spendHtml.includes(text),text);
+const fractionalSpend = renderChart({kind:'spend',rows:[{label:'帯C',value:12.5,secondary:7.5}]});
+assert.equal(classCount(fractionalSpend,'chart-track'),2,'spend series preserve finite decimal values');
+assert(fractionalSpend.includes('昼 12.5') && fractionalSpend.includes('夜 7.5'));
+const plainSectionHtml = renderChart(undefined);
+assert(plainSectionHtml.includes('<li>旧表示の行</li>') && plainSectionHtml.includes('<li>別の行</li>'));
+for (const invalid of [null,[],{kind:'unknown',rows:rowsOf([1])},{kind:'scores',rows:[]},
+  {...distribution,rows:distribution.rows.slice(1)},{...distribution,denominator:41},{...distribution,denominator:0},
+  {...distribution,denominator:undefined},{kind:'photos',denominator:2,rows:rowsOf([3])},{kind:'topics',rows:rowsOf([1])},
+  {kind:'topics',denominator:2,rows:rowsOf([0.5])},{kind:'scores',rows:rowsOf([5.01])},{kind:'scores',rows:rowsOf([-1])},
+  {kind:'scores',rows:rowsOf(['1; color:red'])},{kind:'spend',rows:[{label:'A',value:1}]},
+  {kind:'spend',rows:[{label:'A',value:1,secondary:-1}]},{kind:'scores',rows:[{label:' ',value:1}]},
+  {kind:'scores',rows:[{label:'x'.repeat(121),value:1}]},{kind:'scores',rows:[{label:'a\u0000b',value:1}]},
+  {kind:'topics',denominator:Number.MAX_SAFE_INTEGER+1,rows:rowsOf([1])}]) {
+  assert.equal(renderChart(invalid),plainSectionHtml,'invalid chart leaves the entire original section untouched');
+}
+const prose = {title:'聞き取りの記録',body:'見解その一。\n\n見解その二。'};
+const narrativeHtml = renderChart(undefined,prose);
+assert.equal(classCount(narrativeHtml,'aligned-chart'),0);
+assert(narrativeHtml.includes('<p>見解その一。</p><p>見解その二。</p>'));
+const withFootnote = renderChart(distribution,{body:'・説明用リスト\n\n図の前置き。\n\n・置き換える行\n・置き換える別の行\n\n[注記](https://example.org/note)'});
+assert(withFootnote.includes('説明用リスト') && !withFootnote.includes('置き換える行'));
+assert(withFootnote.indexOf('図の前置き。') < withFootnote.indexOf('aligned-chart') && withFootnote.indexOf('aligned-chart') < withFootnote.indexOf('href="https://example.org/note"'));
 const baselinePath=process.argv.find((arg,index)=>index>1&&!arg.startsWith('--')&&process.argv[index-1]!=='--html-dir');
 const baseline=baselinePath?JSON.parse(fs.readFileSync(baselinePath,'utf8')):{report:JSON.stringify(fixture)};
 const report=JSON.parse(baseline.report);
@@ -259,4 +312,38 @@ for(const [name,html] of [['restaurant-report-reviewed',scopedHtml],['restaurant
   fs.writeFileSync(path.join(htmlDir,`${name}.html`),'<!doctype html><html lang="ja"><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:"><title>合成データの表示検証</title><style>'+css+'</style><body><main style="max-width:1160px;margin:0 auto;padding:16px"><h1>見本データ（本番の情報ではありません）</h1><article class="panel report-panel">'+html+'</article></main></body></html>');
 }
 }
+// Optional offline geometry regression using the same SSR output as the assertions above.
+async function checkChartLayout() {
+  const {chromium}=require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+  const browser=await chromium.launch({executablePath:process.env.CHROME_BIN});
+  try {
+    const context=await browser.newContext({offline:true,serviceWorkers:'block'});
+    const page=await context.newPage();
+    const css=fs.readFileSync(root+'/src/style.css','utf8').replace(/@import\s+url\([^)]+\);/g,'');
+    for (const width of [390,530,531,986]) {
+      await page.setViewportSize({width,height:900});
+      await page.setContent(`<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style><main style="max-width:880px;margin:auto;padding:12px">${[distributionHtml,scoreHtml,spendHtml].join('')}</main>`);
+      const geometry=await page.locator('.aligned-chart').evaluateAll(figures=>figures.map(figure=>{
+        const bounds=node=>{const {x,width}=node.getBoundingClientRect();return {x,width}};
+        const all=selector=>Array.from(figure.querySelectorAll(selector));
+        return {overflow:figure.scrollWidth-figure.clientWidth,axis:bounds(figure.querySelector('.chart-axis')),
+          ticks:all('.chart-tick').map(node=>{const {x,width}=bounds(node);return x+width/2}),tracks:all('.chart-track').map(bounds),
+          cells:all('.chart-grid').map(row=>Array.from(row.children).slice(2).map(node=>bounds(node).x+bounds(node).width)),
+          fills:all('.chart-fill').map(node=>({width:bounds(node).width,ratio:parseFloat(node.style.width)/100,color:getComputedStyle(node).backgroundColor}))};
+      }));
+      if(htmlFlag>=0 && [390,986].includes(width)) await page.locator('.report-document-section').first().screenshot({path:path.join(process.argv[htmlFlag+1],`synthetic-chart-${width}.png`)});
+      assert.equal(geometry.length,3);
+      for(const {overflow,axis,ticks,tracks,cells,fills} of geometry){
+        assert(overflow<=1 && axis.width>=54,`chart fits ${width}px viewport and has a visible axis`);
+        ticks.forEach((x,i)=>assert(Math.abs(x-axis.x-i*axis.width/(ticks.length-1))<1,'uniform axis ticks'));
+        tracks.forEach((track,i)=>{assert(Math.abs(track.x-axis.x)<1 && Math.abs(track.width-axis.width)<1,'common plot origin and scale');assert(Math.abs(fills[i].width-track.width*fills[i].ratio)<1,'actual bar width, including zero');});
+        cells.forEach(cols=>assert.deepEqual(cols,cells[0],'aligned numeric columns'));
+      }
+      assert.notEqual(geometry[0].fills[0].color,geometry[0].fills[1].color,'visible peak');
+      assert.notEqual(geometry[2].fills[0].color,geometry[2].fills[1].color,'distinct lunch and dinner series');
+    }
+    console.log('PASS: chart geometry at 390, 530, 531 and 986 CSS pixels.');
+  } finally { await browser.close(); }
+}
+if(process.argv.includes('--chart-layout')) checkChartLayout().catch(error=>{console.error(error);process.exitCode=1;});
 console.log(`PASS: ${report.keyFindings.length} legacy findings, ${report.actionPlan.length} legacy actions, ${report.detailSections.length} legacy chapters; reviewed inventory separation and reasons; scoped priorities/anchors; actual App agents branch with claim decisions, original text, old-report and partial-error coverage; table/list/URL safety.`);

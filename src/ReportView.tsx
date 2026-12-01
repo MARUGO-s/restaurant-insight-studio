@@ -1,6 +1,8 @@
-import { createContext, useContext, type ReactNode } from "react";
+import { createContext, useContext, type CSSProperties, type ReactNode } from "react";
 
-type DetailSection = { title: string; body: string; columns?: string[]; rows?: string[][]; sources?: string[] };
+type ChartRow = { label: string; value: number; secondary?: number };
+type DetailChart = { kind: "distribution" | "topics" | "photos" | "scores" | "spend"; rows: ChartRow[]; denominator?: number };
+type DetailSection = { title: string; body: string; chart?: DetailChart; columns?: string[]; rows?: string[][]; sources?: string[] };
 type Finding = { scope?: string; id?: string; title: string; severity?: string; confidence?: string; issue?: string; evidence?: string; impact?: string; counterpoint?: string; verification?: string; action?: string; sources?: string[] };
 type Action = { scope?: string; priority?: string; action: string; reason?: string; effort?: string; timing?: string; findingIds?: string[]; owner?: string; steps?: string[]; deliverable?: string; metric?: string; baseline?: string; target?: string; verification?: string };
 type Product = { id?: string; name: string; price: string; conditions: string; source: string; site: string; reviewStatus?: string; reviewReason?: string };
@@ -131,8 +133,84 @@ function legacyActions(body: string) {
 }
 
 const chapterTitle = (title: string) => title.replace(/^\d{1,2}[.．、]\s*/, "");
+const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const isMeasure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER;
+function parseChart(raw: unknown): DetailChart | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw.rows) || !raw.rows.length || raw.rows.length > 100) return;
+  const { kind, denominator } = raw;
+  if (kind !== "distribution" && kind !== "scores" && kind !== "topics" && kind !== "photos" && kind !== "spend") return;
+  if (denominator !== undefined && (!isCount(denominator) || denominator === 0)) return;
+  const rows: ChartRow[] = [];
+  for (const row of raw.rows) {
+    if (!isRecord(row) || typeof row.label !== "string" || !row.label.trim() || row.label.length > 120 || /[\u0000-\u001f\u007f-\u009f]/.test(row.label)) return;
+    if (!isMeasure(row.value)) return;
+    if (kind === "spend") {
+      if (!isMeasure(row.secondary)) return;
+      rows.push({ label: row.label, value: row.value, secondary: row.secondary });
+      continue;
+    }
+    if (row.secondary !== undefined || (kind === "scores" ? row.value > 5 : !isCount(row.value))) return;
+    rows.push({ label: row.label, value: row.value });
+  }
+  if (kind === "scores" || kind === "spend") return { kind, rows, denominator };
+  if (!denominator || rows.some(row => row.value > denominator)) return;
+  if (kind === "distribution" && (rows.length !== 9 || rows.reduce((total, row) => total + row.value, 0) !== denominator)) return;
+  return { kind, rows, denominator };
+}
+
+function countScale(peak: number) {
+  const roughStep = Math.max(1, peak / 4);
+  const magnitude = 10 ** Math.floor(Math.log10(roughStep));
+  const step = ([1, 2, 5, 10].find(n => n * magnitude >= roughStep) ?? 10) * magnitude;
+  const intervals = Math.max(1, Math.ceil(peak / step));
+  return { max: intervals * step, ticks: Array.from({ length: intervals + 1 }, (_, i) => i * step) };
+}
+
+const formatScore = (value: number) => Number(value.toFixed(2)) === value ? value.toFixed(2) : String(value);
+function ChartBar({ value, max, night = false }: { value: number; max: number; night?: boolean }) {
+  return <span className="chart-track" aria-hidden="true"><span className={night ? "chart-fill chart-night" : "chart-fill"} style={{ width: `${value / max * 100}%` }}/></span>;
+}
+function AlignedChart({ chart, title }: { chart: DetailChart; title: string }) {
+  const peak = Math.max(...chart.rows.map(row => Math.max(row.value, row.secondary ?? 0)));
+  const scores = chart.kind === "scores";
+  const spend = chart.kind === "spend";
+  const denominator = !scores && !spend ? chart.denominator : undefined;
+  const unit = chart.kind === "distribution" ? "人" : chart.kind === "photos" ? "枚" : "件";
+  const { max, ticks } = scores ? { max: 5, ticks: [0, 1, 2, 3, 4, 5] } : countScale(peak);
+  return <figure className={`aligned-chart chart-${chart.kind}`} aria-label={title} style={{ "--chart-tick": `${100 / (ticks.length - 1)}%` } as CSSProperties}>
+    <div className="chart-grid chart-head">
+      <span>{chart.kind === "distribution" ? "点数帯" : spend ? "価格帯" : "項目"}</span>
+      <span className="chart-axis" aria-hidden="true">{ticks.map(tick => <span className="chart-tick" key={tick} style={{left: `${tick / max * 100}%`}}>{tick}</span>)}</span>
+      <span className="chart-num">{scores ? "平均点" : spend ? "昼・夜" : `${unit}数`}</span>{denominator !== undefined && <span className="chart-num">割合</span>}
+    </div>
+    {chart.rows.map(({ label, value, secondary }, i) => <div key={i} className={`chart-grid chart-row${peak > 0 && (value === peak || secondary === peak) ? " chart-peak" : ""}`}>
+      <span>{label}</span>
+      {spend && secondary !== undefined ? <>
+        <span className="chart-pair"><ChartBar value={value} max={max}/><ChartBar value={secondary} max={max} night/></span>
+        <span className="chart-num chart-pair"><span>昼 {value}</span><span>夜 {secondary}</span></span>
+      </> : <>
+        <ChartBar value={value} max={max}/><span className="chart-num">{scores ? `${formatScore(value)}点` : chart.kind === "distribution" ? value : `${value}${unit}`}</span>
+        {denominator !== undefined && <span className="chart-num">{(value / denominator * 100).toFixed(1)}%</span>}
+      </>}
+    </div>)}
+    {denominator !== undefined && <figcaption className="chart-foot">割合の母数：{denominator}{unit}</figcaption>}
+  </figure>;
+}
+
+// Replace the last list block, not the surrounding prose or source links.
+// Bar labels and values come exclusively from the validated chart, never from the list.
+function ChartBody({ section, chart }: { section: DetailSection; chart: DetailChart }) {
+  const lines = section.body.trimEnd().split(/\r?\n/);
+  let end = lines.length;
+  while (end > 0 && !listLine(lines[end - 1].trim())) end--;
+  let start = end;
+  while (start > 0 && listLine(lines[start - 1].trim())) start--;
+  const before = end ? lines.slice(0, start).join("\n") : section.body;
+  const after = end ? [...lines.slice(start, end).filter(line => /https?:\/\//i.test(line)), ...lines.slice(end)].join("\n").trim() : "";
+  return <>{before && <RichBody text={before}/>}<AlignedChart chart={chart} title={chapterTitle(section.title)}/>{after && <RichBody text={after}/>}</>;
+}
 function DocumentSection({ section, index, inventory }: { section: DetailSection; index: number; inventory?: ReactNode }) {
-  return <section id={`report-section-${index}`} className="report-document-section"><header><span className="chapter-number">{String(index + 1).padStart(2, "0")}</span><h3><ProductText text={chapterTitle(section.title)}/></h3></header><RichBody text={section.body}/>{inventory}{!!section.columns?.length && !!section.rows?.length && <DataTable columns={section.columns} rows={section.rows} caption={`${chapterTitle(section.title)}の比較・整理`}/ >}{!!section.sources?.length && <SourceLinks sources={section.sources}/>}</section>;
+  return <section id={`report-section-${index}`} className="report-document-section"><header><span className="chapter-number">{String(index + 1).padStart(2, "0")}</span><h3><ProductText text={chapterTitle(section.title)}/></h3></header>{section.chart ? <ChartBody section={section} chart={section.chart}/> : <RichBody text={section.body}/ >}{inventory}{!!section.columns?.length && !!section.rows?.length && <DataTable columns={section.columns} rows={section.rows} caption={`${chapterTitle(section.title)}の比較・整理`}/ >}{!!section.sources?.length && <SourceLinks sources={section.sources}/>}</section>;
 }
 function Contents({ sections }: { sections: DetailSection[] }) { return <nav className="report-contents" aria-label="レポートの目次"><b>このレポートの内容</b><div>{sections.map((section,index) => <a href={`#report-section-${index}`} key={index}>{String(index + 1).padStart(2,"0")}　<ProductText text={chapterTitle(section.title)}/></a>)}</div></nav>; }
 
@@ -168,7 +246,7 @@ function parseReport(text: string): ReportDocument | null {
       originalProductInventory: Array.isArray(value.originalProductInventory) ? parseProducts(value.originalProductInventory) : undefined,
       claimReviews: Array.isArray(value.claimReviews) ? records(value.claimReviews).map((item) => ({ agentId: stringValue(item.agentId), claim: stringValue(item.claim), decision: stringValue(item.decision), reason: stringValue(item.reason), sources: strings(item.sources) })) : undefined,
       researchCoverage: records(value.researchCoverage).map((item) => ({ targetId: stringValue(item.targetId), site: stringValue(item.site), status: stringValue(item.status), scope: stringValue(item.scope), limitation: stringValue(item.limitation), sources: strings(item.sources) })),
-      detailSections: records(value.detailSections).map((section) => ({ title: stringValue(section.title), body: stringValue(section.body), columns: strings(section.columns), rows: Array.isArray(section.rows) ? section.rows.filter(Array.isArray).map((row) => row.map((cell: unknown) => typeof cell === "string" || typeof cell === "number" ? String(cell) : "")) : [], sources: strings(section.sources) })),
+      detailSections: records(value.detailSections).map((section) => ({ title: stringValue(section.title), body: stringValue(section.body), chart: parseChart(section.chart), columns: strings(section.columns), rows: Array.isArray(section.rows) ? section.rows.filter(Array.isArray).map((row) => row.map((cell: unknown) => typeof cell === "string" || typeof cell === "number" ? String(cell) : "")) : [], sources: strings(section.sources) })),
       conflicts: records(value.conflicts).map((item) => ({ topic: stringValue(item.topic), resolution: stringValue(item.resolution), accounts: records(item.accounts).map((account) => ({ reportId: stringValue(account.reportId), sourceLabel: stringValue(account.sourceLabel), claim: stringValue(account.claim) })) })),
       provenance: records(value.provenance).map((item) => ({ reportId: stringValue(item.reportId), sourceLabel: stringValue(item.sourceLabel), createdAt: stringValue(item.createdAt), usedFor: stringValue(item.usedFor) })),
       merge: isRecord(value.merge) ? { model: stringValue(value.merge.model), sourceReportIds: strings(value.merge.sourceReportIds), mergedAt: stringValue(value.merge.mergedAt) } : undefined,
