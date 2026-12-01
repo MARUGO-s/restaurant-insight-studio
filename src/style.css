@@ -289,6 +289,40 @@ html{scroll-behavior:smooth;scroll-padding-top:100px}body{min-width:320px}.app-s
 .reference-used{margin:0 0 16px;padding:12px 14px;border:1px solid #e4e9df;border-radius:8px;background:#f7f9f5}
 .reference-used summary{cursor:pointer;font-size:12px;font-weight:700;color:#344a3b}
 .reference-used ul{margin:8px 0 0;padding:0 0 0 18px;font-size:11px;line-height:1.8;color:#5a655c}
+/* Structured report charts: all rows, including the axis, use the same grid. */
+.report-document-section .aligned-chart {
+  --chart-columns: minmax(80px,1fr) minmax(95px,3.5fr) 48px 62px;
+  margin: 10px 0; color: #25372d; font-size: 15px; line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.report-document-section .aligned-chart:is(.chart-scores,.chart-spend) {
+  --chart-columns: minmax(80px,1fr) minmax(95px,3.5fr) 64px;
+}
+.aligned-chart .chart-grid { display: grid; grid-template-columns: var(--chart-columns); gap: 10px; align-items: center; }
+.aligned-chart .chart-head { align-items: end; margin-bottom: 2px; font-size: 12px; color: #475e50; }
+.aligned-chart .chart-axis { position: relative; height: 1.5em; font-size: 11px; }
+.aligned-chart .chart-tick { position: absolute; bottom: 0; transform: translateX(-50%); }
+.aligned-chart .chart-row { min-height: 28px; border-bottom: 1px solid #eef2ee; }
+.aligned-chart .chart-row > :first-child { overflow-wrap: anywhere; }
+.aligned-chart .chart-num { text-align: right; white-space: nowrap; }
+.aligned-chart .chart-track {
+  display: block; height: 14px; box-shadow: inset -1px 0 #d8e2dc;
+  background: repeating-linear-gradient(to right,#d8e2dc 0 1px,transparent 1px var(--chart-tick)), #f0f4f1;
+}
+.aligned-chart .chart-fill { display: block; height: 100%; border-radius: 0 2px 2px 0; background: #619383; }
+.aligned-chart .chart-peak { font-weight: 650; background: #f3f8f5; }
+.aligned-chart .chart-peak .chart-fill { background: #17634c; }
+.aligned-chart .chart-pair { display: grid; grid-auto-rows: 21px; align-items: center; }
+.aligned-chart .chart-fill.chart-night { background: #6a77a2; }
+.aligned-chart .chart-peak .chart-night { background: #485780; }
+.aligned-chart .chart-foot { margin-top: 8px; font-size: 12px; color: #526457; }
+@media(max-width:530px) {
+  .report-document-section .aligned-chart { --chart-columns: 66px minmax(54px,1fr) 34px 48px; font-size: 13px; }
+  .report-document-section .aligned-chart:is(.chart-scores,.chart-spend) { --chart-columns: 86px minmax(54px,1fr) 48px; }
+  .aligned-chart .chart-grid { gap: 6px; }
+  .aligned-chart .chart-row { min-height: 27px; }
+  .aligned-chart .chart-head,.aligned-chart .chart-foot { font-size: 11px; }
+}
 .costs-tab-gate{width:min(420px,calc(100% - 32px));margin:24px auto}
 .costs-tab-gate h2{margin-top:0}
 .costs-tab-gate .secondary-button{width:100%;margin-top:8px}
