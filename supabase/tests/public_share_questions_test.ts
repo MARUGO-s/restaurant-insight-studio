@@ -144,7 +144,7 @@ Deno.test("reservation failures and intervening revocation/disable never dispatc
     const [state, share, expected] of [
       [null, null, 503],
       [{ status: "denied" }, null, 403],
-      [{ status: "unavailable" }, null, 403],
+      [{ status: "unavailable" }, null, 503],
       [{ status: "limited" }, null, 429],
       [{ status: "duplicate" }, null, 409],
       [{ status: "ok", userId: owner }, row, 503],

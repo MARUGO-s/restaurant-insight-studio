@@ -97,7 +97,7 @@ function integratedReport(text: string) {
 
 const lookupReport = (token: string, grant: string) => rpc("restaurant_insight_read_open_share", { p_token: token, p_grant: grant });
 const empty = (status: number) => new Response(null, {status, headers: responseHeaders});
-const failure = (status: unknown) => empty(status === "denied" || status === "unavailable" ? 403 : status === "limited" ? 429 : status === "duplicate" ? 409 : 503);
+const failure = (status: unknown) => empty(status === "denied" ? 403 : status === "limited" ? 429 : status === "duplicate" ? 409 : 503);
 const exactKeys = (body: Record<string,unknown>, keys: string[]) => Object.keys(body).length === keys.length && keys.every(k=>Object.hasOwn(body,k));
 const capability = (s: unknown): s is string => typeof s === "string" && s.length === 64 && reportShareTokenPattern.test(s);
 
@@ -128,7 +128,9 @@ export async function handlePublicReportShare(request: Request, lookup = lookupR
       if (typeof body.password !== "string" || !body.password || new TextEncoder().encode(body.password).byteLength > 72 || body.password.includes("\u0000")) return empty(403);
       const result = await rpc("restaurant_insight_open_share", {p_token:token,p_password:body.password});
       if (!isRecord(result)) return empty(503);
-      if (result.status !== "ok") return failure(result.status);
+      // Keep the pre-open response opaque. A question reservation failure, on the other hand,
+      // does not invalidate a viewer’s existing grant.
+      if (result.status !== "ok") return result.status === "unavailable" ? empty(403) : failure(result.status);
       return capability(result.grant) ? json({grant:result.grant},200) : empty(503);
     }
     if (body.action === "quota" && exactKeys(body,["action"])) {
