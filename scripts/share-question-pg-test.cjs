@@ -76,6 +76,31 @@ async function test(c){
   check(await scalar(c,`select to_regprocedure('${create}(uuid)') is not null`),'missing opt-in share creator');
   await firstChoice(c,oldStore);
   await gates(c,id,tok,before,historic);
+  await ownerStatus(c);
+}
+async function ownerStatus(c) {
+  const file=path.join(migrations,'20261201032000_restaurant_insight_owner_share_status.sql');
+  if(fs.existsSync(file)) await c.query(fs.readFileSync(file,'utf8'));
+  const name='public.restaurant_insight_owner_share_status', signature=name+'(uuid,uuid)';
+  check(await scalar(c,'select to_regprocedure($1) is not null',[signature]),'owner-only share status RPC missing');
+  for(const role of ['anon','authenticated','service_role']) {
+    check(await scalar(c,"select has_function_privilege($1,$2,'EXECUTE')",[role,signature])===(role==='service_role'),'owner status service-only ACL: '+role);
+  }
+  const id=await report(c,'gourmet_checker');
+  const status=(actor)=>service(name,actor,id);
+  check(JSON.stringify(await status(owner))==='{"token":null}','unshared owner sees no token');
+  check(await status(stranger)===null,'reader is not the owner');
+  const token=crypto.randomBytes(32).toString('hex');
+  await service(legacy,owner,id,'create',token);
+  const ro=await status(owner);
+  check(ro.token===token && ro.questionEnabled===false && Object.keys(ro).length===2,'existing read-only owner status');
+  check(await status(stranger)===null,'reader cannot see existing share status');
+  await c.query('update public.restaurant_insight_reports set deleted_at=now() where id=$1',[id]);
+  check(await status(owner)===null,'trashed report has no owner status');
+  const enabledId=await report(c);
+  await c.query("update public.restaurant_insight_reports set store_url='https://bar-maru5.com/' where id=$1",[enabledId]);
+  const enabled=await issue(enabledId), actual=await service(name,owner,enabledId);
+  check(enabled.questionEnabled && actual.questionEnabled===true && actual.token===enabled.token && Object.keys(actual).length===2,'existing question-enabled owner status');
 }
 const open='public.restaurant_insight_open_share', gated='public.restaurant_insight_read_open_share', reserve='public.restaurant_insight_reserve_shared_question';
 const call=(role,name,args,uid)=>session(role,c=>scalar(c,`select ${name}(${args.map((_,i)=>'$'+(i+1)).join(',')})`,args),uid);

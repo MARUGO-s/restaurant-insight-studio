@@ -87,7 +87,14 @@ Deno.test("share management binds to the authenticated owner and generates a fre
       const args=JSON.parse(String(options?.body));assert.equal(args.p_user_id,owner);assert.equal(args.p_report_id,report);
       if(path.endsWith('_source'))return Promise.resolve(Response.json(stored));
       assert.deepEqual(args.p_snapshot,stored);assert.equal(args.p_proof.id,'13999991');assert.equal(args.p_proof.key,new URL(stored.saved).href.slice(8));
+      active = token;
       return Promise.resolve(Response.json({token,questionEnabled:true,internal:stored}));
+    }
+    if (path === "/rest/v1/rpc/restaurant_insight_owner_share_status") {
+      const args = JSON.parse(String(options?.body));
+      assert.deepEqual(args, {p_user_id: owner, p_report_id: args.p_report_id});
+      assert.equal(new Headers(options?.headers).get("apikey"), settings.SUPABASE_SERVICE_ROLE_KEY);
+      return Promise.resolve(Response.json(args.p_report_id === report ? {token: active, questionEnabled: active === token, internal: stored} : null));
     }
     assert.equal(path, "/rest/v1/rpc/restaurant_insight_manage_report_share");
     assert.equal(new Headers(options?.headers).get("apikey"), settings.SUPABASE_SERVICE_ROLE_KEY);
@@ -112,12 +119,16 @@ Deno.test("share management binds to the authenticated owner and generates a fre
     assert.notEqual(created.token, token);
     assert.deepEqual(Object.keys(created), ["token"]);
     assert.deepEqual(await (await handleApi(authRequest("create_report_share"))).json(), created);
-    assert.notEqual(calls[1].p_token, calls[2].p_token);
+    assert.deepEqual(await (await handleApi(authRequest("report_share_status"))).json(), {token: created.token, questionEnabled: false});
+    const creates = calls.filter(call => call.p_action === "create");
+    assert.equal(creates.length, 2);
+    assert.notEqual(creates[0].p_token, creates[1].p_token);
     assert.equal((await handleApi(authRequest("report_share_status", owner))).status, 404);
     assert.deepEqual(await (await handleApi(authRequest("revoke_report_share"))).json(), { token: null });
     assert.ok(calls.every((call) => call.p_user_id === owner));
     const first = await handleApi(new Request(url,{method:'POST',headers:{Authorization:'Bearer offline-user'},body:JSON.stringify({action:'create_question_share',reportId:report})}));
     assert.equal(first.status,200);assert.deepEqual(await first.json(),{token,questionEnabled:true});
+    assert.deepEqual(await (await handleApi(authRequest("report_share_status"))).json(), {token, questionEnabled: true});
     assert.equal((await handleApi(authRequest('create_question_share'))).status,400,'extra identity assertions rejected');
   } finally {
     globalThis.fetch = savedFetch;

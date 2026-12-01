@@ -111,6 +111,7 @@ function ShareDialog({ reportId, storeName, onClose }: { reportId: string; store
     </div>}
     {!pending && url && unchangedLink && <p role="alert" className="report-share-error">既存のリンクは閲覧専用のままです。質問を受け付けるには共有を停止し、新しいリンクを発行してください。</p>}
     {!pending && url && share?.questionEnabled === true && <p>この共有リンクでは質問を受け付けます。</p>}
+    {!pending && url && share?.questionEnabled === false && !unchangedLink && <p>この共有リンクは閲覧専用です。</p>}
     {!pending && url && <div className="report-share-link">
       <label htmlFor={inputId}>共有URL</label>
       <input id={inputId} ref={urlInput} type="text" readOnly value={url} spellCheck={false} autoComplete="off"/>

@@ -1442,7 +1442,7 @@ const reportIdFor = (value: unknown) => {
   return value;
 };
 const reportShareActions = new Map([
-  ["report_share_status", "status"], ["create_report_share", "create"], ["revoke_report_share", "revoke"],
+  ["create_report_share", "create"], ["revoke_report_share", "revoke"],
 ]);
 async function manageReportShare(admin: any, userId: string, input: any, action: string) {
   return await rpc(admin, "restaurant_insight_manage_report_share", {
@@ -1522,6 +1522,16 @@ export async function handleApi(req: Request) {
         const share=await issueQuestionShare(userId,reportId,(name:string,args:Record<string,unknown>)=>rpc(admin,name,args));
         return share ? json(share) : json({error:"レポートが見つかりません。"},404);
       } catch { return json({error:"共有の状態を再確認してください。"},503); }
+    }
+    if (input.action === "report_share_status") {
+      const reportId = reportIdFor(input.reportId);
+      try {
+        const share = await rpc(serviceDb(), "restaurant_insight_owner_share_status", {p_user_id: userId, p_report_id: reportId});
+        if (!share) return json({error:"レポートが見つかりません。"}, 404);
+        if (share.token === null) return json({token:null});
+        if (typeof share.token !== "string" || !/^[a-f0-9]{64}$/.test(share.token) || typeof share.questionEnabled !== "boolean") throw new Error("Invalid share status");
+        return json({token: share.token, questionEnabled: share.questionEnabled});
+      } catch { return json({error:"共有の状態を再確認してください。"}, 503); }
     }
     const shareAction = reportShareActions.get(input.action);
     if (shareAction) {

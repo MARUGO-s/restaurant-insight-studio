@@ -43,7 +43,7 @@ async function fixture(browser, bundle, owner, boundary) {
   return {page,ctx,errors,async done(){assert.deepEqual(errors,[]);await ctx.close();}};
 }
 async function ownerCheck(browser,bundle) {
-  const writes=[]; let active=null, permit=false,review=false;
+  const writes=[]; let active=null, permit=false,review=false,statusReads=0;
   const f=await fixture(browser,bundle,true,async(req,u,route)=>{
     assert.equal(req.headers().authorization,'Bearer '+jwt);
     if(u.pathname==='/auth/v1/user')return route.fulfill({json:user});
@@ -55,7 +55,11 @@ async function ownerCheck(browser,bundle) {
     assert.equal(u.pathname,'/functions/v1/restaurant-analysis');
     if(['report_share_status','create_report_share','revoke_report_share'].includes(body.action)) {
       assert.deepEqual(body,{action:body.action,reportId:row.id});
-      if(body.action!=='report_share_status')writes.push(body.action);
+      if(body.action==='report_share_status') {
+        statusReads++;
+        return route.fulfill({json:active ? {token:active,questionEnabled:active===tokenB && permit} : {token:null}});
+      }
+      writes.push(body.action);
       if(body.action==='create_report_share')active=tokenA;
       if(body.action==='revoke_report_share')active=null;
       return route.fulfill({json:{token:active}});
@@ -71,11 +75,22 @@ async function ownerCheck(browser,bundle) {
   quotaCopy(await d.innerText());
   await create.click();await revoke.waitFor();assert.deepEqual(writes,['create_report_share']);assert.equal(await check.count(),0);
   assert.equal(await d.getByLabel('共有URL').inputValue(),origin+base+'report.html#'+tokenA);await d.getByRole('button',{name:'URLをコピー'}).click();
+  async function reopen(mode,token) {
+    const reads=statusReads,mutations=writes.length;
+    await d.getByRole('button',{name:'閉じる'}).click();
+    await p.getByRole('button',{name:'共有リンク',exact:true}).click();
+    await revoke.waitFor();
+    assert.equal(await d.getByLabel('共有URL').inputValue(),origin+base+'report.html#'+token);
+    assert.ok(await d.getByText(mode,{exact:true}).isVisible(),'persisted link mode on reopen');
+    assert.equal(statusReads,reads+1);assert.equal(writes.length,mutations);
+  }
+  await reopen('この共有リンクは閲覧専用です。',tokenA);
   await revoke.click();await check.check();await create.click();await revoke.waitFor();
   assert.match(await d.innerText(),/閲覧専用/);assert.match(await d.innerText(),/停止.*発行/s);assert.equal(await check.count(),0);
   await revoke.click();assert.equal(await check.isChecked(),false);permit=true;await check.check();await create.click();await revoke.waitFor();
   assert.equal(await d.getByRole('link',{name:/閲覧ページ/}).getAttribute('href'),origin+base+'report.html#'+tokenB);
   assert.deepEqual(writes,['create_report_share','revoke_report_share','opt-in','revoke_report_share','opt-in']);
+  await reopen('この共有リンクでは質問を受け付けます。',tokenB);
   await revoke.click();review=true;await check.check();await create.click();await d.getByText(/運用者の確認が必要/).waitFor();
   assert.equal(await d.getByLabel('共有URL').count(),0);assert.equal(await check.isChecked(),false);
   await create.click();await revoke.waitFor();assert.equal(writes.at(-1),'create_report_share','can choose read-only after review hold');await f.done();
