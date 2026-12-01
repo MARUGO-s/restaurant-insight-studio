@@ -140,7 +140,7 @@ async function questionHistory(c) {
   }
   const checkpoint=(job,output)=>service('public.restaurant_insight_checkpoint_job',job.id,job.lease_token,JSON.stringify(output));
   const finish=(job,output,error=null,retryable=false)=>service('public.restaurant_insight_finish_job',job.id,job.lease_token,output===null?null:JSON.stringify(output),error,retryable);
-  async function finalizeOffline(input,agents,draft,keyMessage) {
+  async function finalizeOffline(input,agents,draft,keyMessage,poll) {
     // Run the real verifier/finalizer in Node without opening a Supabase client,
     // making any network request, or requiring Edge-only npm resolution.
     const {registerHooks,stripTypeScriptTypes}=require('node:module');
@@ -165,11 +165,12 @@ async function questionHistory(c) {
     globalThis.fetch=async()=>{attemptedFetch=true;throw new Error('unexpected fetch in finalizer');};
     globalThis.Deno={env:{get:()=>undefined}};
     try {
-      const {finalizeSynthesis}=await import('../supabase/functions/restaurant-analysis/core.ts');
+      const {finalizeSynthesis,synthesize}=await import('../supabase/functions/restaurant-analysis/core.ts');
       const {qualityReport,evidenceUrl}=await import('../supabase/tests/report_quality_fixture.ts');
       const {withIntegrityReviews}=await import('../supabase/tests/report_integrity_fixture.ts');
       const report=withIntegrityReviews({...qualityReport(),keyMessage},agents.map(a=>({...a,text:a.text.split('\n')[0]})));
-      const text=JSON.stringify({critique:'公開資料の記述を照合。',report});
+      const text=JSON.stringify({critique:'公開資料の記述を照合。'+(poll?evidenceUrl:''),report});
+      if(poll) return await poll({synthesize,text,evidenceUrl});
       const saved=await finalizeSynthesis(input,agents,{...draft,text,toolSources:[evidenceUrl]});
       check(!attemptedFetch && JSON.parse(saved.report_row.report).qualityGate.version===3,'real verifier and writer output, no fetch');
       return saved;
@@ -179,7 +180,7 @@ async function questionHistory(c) {
       hook.deregister();
     }
   }
-  async function writer(text,{user=owner,store=url,date='2026-11-20',doc={},references=refs,socialPlan,retryScope,socialText,realFinalize=false}={}) {
+  async function writer(text,{user=owner,store=url,date='2026-11-20',doc={},references=refs,socialPlan,retryScope,socialText,realFinalize=false,pollStatus,finalTool='https://example.test/later-tool'}={}) {
     const input={...baseInput(store),...references};
     const runId=await service('public.restaurant_insight_queue_run',user,JSON.stringify(input));
     const byKey=Object.fromEntries((await c.query('select job_key,id from public.restaurant_insight_jobs where run_id=$1',[runId])).rows.map(j=>[j.job_key,j.id]));
@@ -209,12 +210,16 @@ async function questionHistory(c) {
         Object.assign(metadata,{research_version:1,research_mode:plan.mode,research_reason:plan.reason,baseline_report_id:plan.baseline?.reportId??null,
           baseline_run_id:plan.baseline?.runId??null,full_research_at:plan.fullResearchAt,search_from_date:plan.fromDate??null,search_to_date:plan.toDate});
         check(await checkpoint(job,output),'completed social checkpoint recorded');
-      } else if(!market) Object.assign(output,{directPages:[],menuInventory:[]});
+      } else if(!market) {
+        Object.assign(output,{directPages:[],menuInventory:[]});
+        if(pollStatus) output.sources=[(await import('../supabase/tests/report_quality_fixture.ts')).evidenceUrl];
+      }
       await receipt(user,job,costId,social?key:market?'market_research':'gourmet_research',provider,metadata);
       check((await finish(job,output)).status==='done','native research finish accepted');
       research[key]=output;
     }
-    const job=await claim(byKey.synthesis), costId=crypto.randomUUID(), responseId=`resp_synthesis_${costId}`;
+    let job=await claim(byKey.synthesis);
+    const costId=crypto.randomUUID(), responseId=`resp_synthesis_${costId}`;
     const recent=research.social_recent, past=research.social_history;
     const agents=[research.market,research.gourmet,{id:'social',provider:'xAI Grok',status:'done',researchUpdates:[recent.reuse,past.reuse],
       text:`調査の更新履歴\n${updateSummary(recent.reuse,'最近の体験')}\n${updateSummary(past.reuse,'過去の体験・発信')}\n保存済み記録と今回の差分を合わせて検討する。古い体験を今回取得した声や現在の運用と断定しない。前回の反例を落とさず、更新情報と矛盾すれば時点・制約を示す。\n## 最近の体験\n${recent.text}\n\n## 過去の体験・発信との比較\n${past.text}`,
@@ -226,14 +231,76 @@ async function questionHistory(c) {
     const fixture={synthesisDraft,synthesisComplete:true,sourceRecovery,report_row:{store_name:input.storeName,store_url:input.storeUrl,
       group_name:input.groupName,selected_sites:input.selectedSites,agents,critique,critique_sources:[],
       report:JSON.stringify({...narrative,qualityGate:{version:3,checkedAt:sourceRecovery.checkedAt,checks:keyChecks},productInventory:[]}),report_sources:[]}};
-    const output={...(realFinalize?await finalizeOffline(input,agents,synthesisDraft,text):fixture),backgroundSynthesisPending:false};
-    await receipt(user,job,costId,'fact_check_synthesis','OpenAI',{synthesis_background:true,request_phase:'finished',response_status:'completed',provider_response_id:responseId,http_status:200});
-    check(await checkpoint(job,{backgroundSynthesisPending:true}),'background marker initially armed');
-    check(await checkpoint(job,{...output,backgroundSynthesisPending:true}),'writer checkpoint precedes settlement');
+    let output;
+    if(pollStatus) {
+      // Execute both actual backgroundSynthesis branches (including sourceUrls, saveCost and
+      // finalization). Only the Responses transport and the narrow SDK-to-native-SQL adapter are fixtures.
+      output=await finalizeOffline(input,agents,synthesisDraft,text,async({synthesize,text:full,evidenceUrl})=>{
+        const tool='https://example.test/background-tool', prefix=full.slice(0,full.indexOf(evidenceUrl)+evidenceUrl.length+1);
+        const visible=pollStatus!=='empty', methods=[];
+        globalThis.Deno.env.get=name=>name==='OPENAI_API_KEY'?'offline-only':undefined;
+        globalThis.fetch=async(target,init)=>{
+          const first=methods.length===0, active=visible && methods.length===1, url=new URL(target); methods.push(init.method);
+          check(url.origin==='https://api.openai.com' && url.pathname==='/v1/responses'+(first?'':'/'+responseId) &&
+            init.method===(first?'POST':'GET') && methods.length<=(visible?3:2),'only one offline submission and its own polls');
+          return Response.json({id:responseId,status:first?'queued':active?pollStatus:'completed',output_text:first?'':active?prefix:full,
+            output:[{type:'web_search_call',action:{sources:(first?[]:active?[tool]:[tool,finalTool]).map(url=>({url}))}}]});
+        };
+        const costDb={from(table){
+          check(table==='restaurant_insight_cost_events','meter accesses only native cost events'); const f={};
+          return {select(){return this;},order(){return this;},eq(k,v){f[k]=v;return this;},async limit(){
+            const active='request_metadata->>synthesis_background' in f;
+            const {rows}=await c.query(`select * from public.restaurant_insight_cost_events where user_id=$1 and run_id=$2 and job_id=$3
+              and operation=$4 and ($5::text is null or provider=$5) and request_metadata->>$6=$7`,[f.user_id,f.run_id,f.job_id,f.operation,
+              f.provider,active?'synthesis_background':'response_status',active?f['request_metadata->>synthesis_background']:f['request_metadata->>response_status']]);
+            return {data:rows};
+          },async insert(r){
+            await c.query(`insert into public.restaurant_insight_cost_events(id,user_id,run_id,job_id,attempt_number,operation,provider,model,
+              request_status,measurement_status,pricing_as_of,request_metadata) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+              [r.id,r.user_id,r.run_id,r.job_id,r.attempt_number,r.operation,r.provider,r.model,r.request_status,r.measurement_status,r.pricing_as_of,r.request_metadata]);
+            return {};
+          },update(r){return {eq(k,id){check(k==='id','immutable meter ID');return {async eq(k,userId){
+            check(k==='user_id' && (await c.query(`update public.restaurant_insight_cost_events set request_status=$1,measurement_status=$2,
+              request_metadata=$3 where id=$4 and user_id=$5`,[r.request_status,r.measurement_status,r.request_metadata,id,userId])).rowCount===1,'same native receipt updated');return {};
+          }};}};}};
+        }};
+        const step=()=>synthesize(input,agents,{costDb,userId:user,runId,jobId:job.id,attempt:job.attempts,operation:'fact_check_synthesis',
+          checkpoint:async o=>check(await checkpoint(job,o),'native synthesis checkpoint')},'',job.output);
+        const pendingStep=async()=>{
+          check(await step()===null,'active response deferred');
+          check(await service('public.restaurant_insight_defer_synthesis',job.id,job.lease_token),'native defer succeeded');
+          const previous=job; job=await claim(job.id);
+          check(previous.attempts===1 && job.attempts===1 && previous.lease_token!==job.lease_token && job.output.backgroundSynthesisPending &&
+            job.output.requiredReportVersion===3,'re-claim kept first attempt under a new lease');
+        };
+        await pendingStep();
+        check(Object.keys(job.output).length===2,'queued submission contains no visible fields');
+        const {rows}=await c.query('select id,attempt_number,request_status,request_metadata from public.restaurant_insight_cost_events where job_id=$1',[job.id]);
+        check(rows.length===1 && rows[0].attempt_number===1 && rows[0].request_status==='unknown' &&
+          rows[0].request_metadata.provider_response_id===responseId,'single first-attempt reservation before poll');
+        if(visible) {
+          await pendingStep();
+          const pending=job.output;
+          check(pending.text===prefix && pending.partial===true && pending.costId===rows[0].id && pending.responseId===responseId && pending.responseStatus===pollStatus &&
+            JSON.stringify(pending.toolSources)===JSON.stringify([tool]) && JSON.stringify(pending.sources)===JSON.stringify([tool,evidenceUrl]),
+            'real GET checkpoint preserves distinct tool and text-only citations on the original receipt');
+        }
+        const completed=await step();
+        check(methods.join(',')===(visible?'POST,GET,GET':'POST,GET') && completed.synthesisDraft.text===full && completed.synthesisDraft.costId===rows[0].id &&
+          completed.synthesisDraft.responseId===responseId && completed.backgroundSynthesisPending===false,'real finalizer settled the same response');
+        return completed;
+      });
+    } else {
+      output={...(realFinalize?await finalizeOffline(input,agents,synthesisDraft,text):fixture),backgroundSynthesisPending:false};
+      await receipt(user,job,costId,'fact_check_synthesis','OpenAI',{synthesis_background:true,request_phase:'finished',response_status:'completed',provider_response_id:responseId,http_status:200});
+      check(await checkpoint(job,{backgroundSynthesisPending:true}),'background marker initially armed');
+      check(await checkpoint(job,{...output,backgroundSynthesisPending:true}),'writer checkpoint precedes settlement');
+    }
     const saved=await finish(job,output);
     check(saved.status==='done' && !!saved.report_id,'native finish_job wrote the report');
     await c.query('update public.restaurant_insight_reports set created_at=$1 where id=$2',[date,saved.report_id]);
     await c.query("update public.restaurant_insight_runs set started_at=now()-interval '2 hours' where id=$1",[runId]);
+    if(pollStatus) output=(await c.query('select output from public.restaurant_insight_jobs where id=$1',[job.id])).rows[0].output;
     return {id:saved.report_id,runId,input,byKey,body:output.report_row.report,research,output};
   }
   async function finishedRun(user,input) {
@@ -293,11 +360,67 @@ async function questionHistory(c) {
     check((await issue(id,owner)).questionEnabled,'fixture parent has its own active opt-in');
     await c.query('update public.restaurant_insight_reports set source_report_ids=$1 where id=$2',[[id,privateRow],root]);
   };
-  const assess=async(usable)=>{
+  const assess=async(usable,expectedBody=body)=>{
     const r=await history(token,grant);
-    return r.status==='ok' && r.omitted===(usable?1:2) && r.sources.length===(usable?1:0) &&
-      (!usable || r.sources[0].report===body);
+    return Object.keys(r).sort().join(',')==='omitted,sources,status' && r.status==='ok' && r.omitted===(usable?1:2) && r.sources.length===(usable?1:0) &&
+      (!usable || (r.sources[0].report===expectedBody && Object.keys(r.sources[0]).sort().join(',')==='createdAt,report'));
   };
+  // Completion-only tool URLs are not checkpoint input: their slash spelling cannot change admission.
+  for (const finalTool of ['https://example.test/?article=menu','https://example.test?article=menu']) {
+    const sample=await writer('completion-only citation',{pollStatus:'in_progress',finalTool});
+    await bindParent(sample.id);
+    check(await assess(true,sample.body),'both completion-only URL spellings preserve the authorized original: '+finalTool);
+  }
+  for(const pollStatus of ['empty','in_progress','queued']) {
+    const polled=await writer('same-response background poll',{pollStatus});
+    await bindParent(polled.id);
+    check(await assess(true,polled.body),`${pollStatus}: service history selected only the finished report after native defer/re-claim`);
+    if(pollStatus!=='in_progress') continue;
+    const jobId=polled.byKey.synthesis, original=polled.output;
+    const setOutput=o=>c.query('update public.restaurant_insight_jobs set output=$1 where id=$2',[o,jobId]);
+    const changeTool=(o,value)=>{o.synthesisDraft.toolSources[0]=value; o.toolSources[0]=value; o.sources[0]=value;};
+    // Start each mutation from the exact native persisted envelope; do not settle an amended report.
+    const faults=[
+      ...['text','sources','toolSources','costId','provider','responseId','responseStatus','partial','requiredReportVersion'].map(k=>['missing '+k,o=>delete o[k]]),
+      ['foreign costId',o=>o.costId=crypto.randomUUID()], ['foreign responseId',o=>o.responseId='resp_different'],
+      ['provider',o=>o.provider='xAI'], ['non-active status',o=>o.responseStatus='completed'], ['partial type',o=>o.partial='true'],
+      ['text not prefix',o=>o.text=o.synthesisDraft.text.slice(1,20)], ['empty text',o=>o.text=''], ['text type',o=>o.text={}],
+      ['unknown top-level key',o=>o.privateNote='private'], ['continuation alongside progress',o=>o.synthesisContinuation={}],
+      ['toolSources not an array',o=>o.toolSources={}], ['sources not an array',o=>o.sources='[]'],
+      ['unknown tool not in final draft',o=>{o.toolSources[0]=o.sources[0]='https://example.test/another-tool';}],
+      ['invented same-host text citation',o=>o.sources[1]='https://example.test/another-page'],
+      ['text citation not in final evidence',o=>{o.report_row.critique_sources=[];o.report_row.report_sources=[];}],
+      ['text citation omitted',o=>o.sources.pop()], ['source order differs',o=>o.sources.reverse()],
+      ['duplicate tool',o=>o.toolSources.push(o.toolSources[0])], ['untyped tool',o=>changeTool(o,{url:o.toolSources[0]})],
+      ['untyped terminal tool',o=>o.synthesisDraft.toolSources.push(null)],
+      ['credential URL even in final receipt',o=>changeTool(o,'https://user@example.test/tool')],
+      ['uncanonicalized tool punctuation',o=>changeTool(o,'https://example.test/tool,')],
+      ['unresolved dot path segment',o=>changeTool(o,'https://example.test/a/../tool')],
+    ];
+    const admitted=[];
+    for(const [label,change] of faults) {
+      const edited=structuredClone(original); change(edited); await setOutput(edited);
+      if(!await assess(false)) admitted.push(label); else checks++;
+    }
+    await setOutput(original);
+    // Both the first-attempt count and single terminal request still constrain this exception.
+    await c.query('update public.restaurant_insight_jobs set attempts=2 where id=$1',[jobId]);
+    check(await assess(false),'progress does not admit a retry');
+    await c.query('update public.restaurant_insight_jobs set attempts=1 where id=$1',[jobId]);
+    const extra=crypto.randomUUID(); await receipt(owner,{id:jobId,run_id:polled.runId,attempts:1},extra,'fact_check_synthesis','OpenAI',{});
+    check(await assess(false),'progress does not admit a second request on the same attempt');
+    await c.query('delete from public.restaurant_insight_cost_events where id=$1',[extra]);
+    const cost=original.synthesisDraft.costId;
+    const {request_metadata:metadata}= (await c.query('select request_metadata from public.restaurant_insight_cost_events where id=$1',[cost])).rows[0];
+    for(const [label,patch] of [['cross-response',{provider_response_id:'resp_else'}],['nonterminal',{response_status:'in_progress'}],
+      ['continuation',{synthesis_continuation_of:'resp_previous'}],['regeneration',{regeneration_id:crypto.randomUUID()}]]) {
+      await c.query('update public.restaurant_insight_cost_events set request_metadata=$1 where id=$2',[{...metadata,...patch},cost]);
+      check(await assess(false),`progress does not admit ${label} payment receipt`);
+    }
+    await c.query('update public.restaurant_insight_cost_events set request_metadata=$1 where id=$2',[metadata,cost]);
+    check(await assess(true,polled.body),'restored exact progress and original receipt');
+    check(!admitted.length,'malformed progress admitted: '+admitted.join(', '));
+  }
   const failures=[];
   const confirm=async(label,usable=false)=>{if(!(await assess(usable))) failures.push(label); else checks++;};
   const prior=await writer('private baseline',{references:privateRefs,socialText:'PRIVATE BASELINE NOTE '.repeat(80),
@@ -312,6 +435,12 @@ async function questionHistory(c) {
     await bindParent(inherited.id);
     await confirm(`${scope}: inherited privately informed notes despite empty current references`);
   }
+  const privatePoll=await writer('poll with inherited notes',{pollStatus:'in_progress',socialPlan:(key,input)=>key==='social_recent'?
+    planSocialResearch(input,owner,key,now,{reportId:prior.id,runId:prior.runId,userId:owner,input:prior.input,startedAt:priorAt.toISOString(),
+      runStatus:'done',identityNotes:'PRIVATE IDENTITY',output:prior.research[key]}):undefined});
+  check(privatePoll.output.responseStatus==='in_progress' && privatePoll.research.social_recent.text.includes('PRIVATE BASELINE NOTE'),
+    'same-request progress does not erase genuine private social reuse');
+  await bindParent(privatePoll.id); await confirm('private social reuse plus normal background progress');
   const retried=await writer('retained private checkpoint',{retryScope:'social_recent'});
   check(retried.research.social_recent.reuse.mode==='full' && retried.research.social_recent.text.includes('PRIVATE CHECKPOINT NOTE'),
     'full-mode retry still has prior-attempt content');

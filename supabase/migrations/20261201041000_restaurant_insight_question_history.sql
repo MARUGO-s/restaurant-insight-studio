@@ -72,15 +72,45 @@ begin
         select from public.restaurant_insight_jobs syn
         cross join lateral (values (syn.output->'report_row',syn.output->'synthesisDraft',syn.output->'sourceRecovery'))
           as w(saved,draft,verification)
+        cross join lateral (values (syn.output - array['report_row','synthesisDraft','sourceRecovery','synthesisComplete',
+          'backgroundSynthesisPending','requiredReportVersion'])) as checkpoint(progress)
         join public.restaurant_insight_cost_events sr on sr.job_id=syn.id and sr.id::text=draft->>'costId'
         where syn.run_id=p.run_id and syn.job_key='synthesis' and syn.status='done' and syn.attempts=1
           and syn.started_at is not null and syn.finished_at=p.finished_at and syn.error_message is null
           and syn.lease_token is null and syn.lease_until is null and syn.dispatch_token_hash is null
-          -- finish_job saves from v_output->'report_row' after merging checkpoints.
-          -- Allow only this current clean envelope: no regeneration, continuation,
-          -- residual draft text or other prior/unknown checkpoint payloads.
-          and syn.output - array['report_row','synthesisDraft','sourceRecovery','synthesisComplete',
-            'backgroundSynthesisPending','requiredReportVersion']='{}'::jsonb
+          -- checkpoint_job and finish_job shallow-merge: an active snapshot can survive
+          -- completion. Accept no residuals, or exactly the writer's first-response family.
+          and (progress='{}'::jsonb or (
+            progress - array['text','sources','toolSources','costId','provider','responseId','responseStatus','partial']='{}'::jsonb
+            and syn.output->'requiredReportVersion'='3'::jsonb and progress->'partial'='true'::jsonb
+            and progress->'provider'='"OpenAI"'::jsonb and progress->>'responseStatus' in ('queued','in_progress')
+            and progress->'costId'=pg_catalog.to_jsonb(sr.id) and progress->'responseId'=draft->'responseId'
+            and pg_catalog.jsonb_typeof(progress->'text')='string' and pg_catalog.btrim(progress->>'text')<>''
+            and pg_catalog.starts_with((draft->>'text') collate pg_catalog."C",progress->>'text')
+            and case when pg_catalog.jsonb_typeof(progress->'toolSources')='array' and pg_catalog.jsonb_typeof(progress->'sources')='array'
+              and pg_catalog.jsonb_typeof(draft->'toolSources')='array' then (
+              -- sourceUrls: tools first, then citations in the visible prefix, trimmed and deduplicated.
+              -- Compare exact URL strings; never equate different paths on the same host. Only
+              -- accept credential-free DNS URLs with unambiguous spellings and final corroboration.
+              with tools as (select value collate pg_catalog."C" as url,ordinality as n from pg_catalog.jsonb_array_elements_text(progress->'toolSources') with ordinality),
+              urls as (select url,n from tools union all
+                select pg_catalog.rtrim(m[1],'`.,;!?。、'),ordinality+pg_catalog.jsonb_array_length(progress->'toolSources')
+                from pg_catalog.regexp_matches((progress->>'text') collate pg_catalog."C",'https?://[^\s<>"`\\\[\]（）)。、。「」『』【】〈〉《》［］｛｝／]+','g') with ordinality as matches(m,ordinality)),
+              distinct_urls as (select url,min(n) as first_seen from urls group by url)
+              select progress->'sources'=coalesce((select pg_catalog.jsonb_agg(url order by first_seen) from distinct_urls),'[]'::jsonb)
+                and (select count(*)=count(distinct url) from tools)
+                and not exists (select from tools where not ((draft->'toolSources') ? url))
+                -- Final-only references are not sent and are not checkpoint evidence. Validate their type, not their spelling.
+                and not exists (select from pg_catalog.jsonb_array_elements(draft->'toolSources') f(url) where pg_catalog.jsonb_typeof(f.url)<>'string')
+                and not exists (select from distinct_urls where url is null or url<>pg_catalog.rtrim(url,'`.,;!?。、')
+                  or pg_catalog.split_part(pg_catalog.split_part(url,'?',1),'#',1) ~* '/(\.|%2e){1,2}(/|$)'
+                  or url collate pg_catalog."C" !~
+                  '^https?://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?(/([A-Za-z0-9._~!$&''()*+,;=:@/?#-]|%[0-9A-Fa-f]{2})*)?$'
+                )
+                and not exists (select from distinct_urls where not ((draft->'toolSources') ? url or coalesce(pg_catalog.jsonb_typeof(saved->'report_sources')='array' and (saved->'report_sources') ? url,false)
+                    or coalesce(pg_catalog.jsonb_typeof(saved->'critique_sources')='array' and (saved->'critique_sources') ? url,false)))
+            ) else false end
+          ))
           and syn.output @> '{"synthesisComplete":true,"backgroundSynthesisPending":false}'::jsonb
           and (not (syn.output ? 'requiredReportVersion') or syn.output->'requiredReportVersion'='3'::jsonb)
           and not exists (select from public.restaurant_insight_synthesis_regenerations a where a.job_id=syn.id)
