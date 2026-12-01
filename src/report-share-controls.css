@@ -8,3 +8,6 @@
 .report-share-link input { width: 100%; min-width: 0; padding: 9px 10px; color: #314532; background: #f6f8f3; border: 1px solid #dce5d7; border-radius: 6px; font: inherit; }
 .report-share-link-actions { display: flex; gap: 8px 14px; align-items: center; flex-wrap: wrap; }
 .report-share-link-actions a { color: #405835; font-size: 13px; text-decoration: underline; }
+.report-share-option { margin: 12px 0; padding: 12px; border: 1px solid #dce5d7; border-radius: 6px; }
+.report-share-option label { display: flex; gap: 8px; align-items: center; font-weight: 650; }
+.report-share-option p { margin: 8px 0 0; font-size: 13px; line-height: 1.7; }

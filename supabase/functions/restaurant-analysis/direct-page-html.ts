@@ -4,7 +4,7 @@ import { extractRenderedTabelogCourseDetail, extractTabelogCourseDetail, TABELOG
 
 export type DirectPageKind = "official" | "tabelog-store" | "tabelog-courses" | "tabelog-course-detail" | "google-maps";
 type ExcerptLimits = { truncated: boolean };
-type PageExcerpt = { title: string; text: string; truncated?: boolean };
+type PageExcerpt = { title: string; text: string; truncated?: boolean; officialHomepage?: string };
 type CaptureCourseLink = (href: string, hasDishCountConflict: boolean) => void;
 type RenderedItem = { text: string; html?: string };
 
@@ -150,6 +150,16 @@ function pageExcerpt(title: string, text: string | null, limits: ExcerptLimits):
   return limits.truncated ? { ...excerpt, truncated: true } : excerpt;
 }
 
+// The listing's specifically labeled field is an independent website assertion.
+// Do not follow it, copy body links, or add it to public report receipts.
+function attachHomepage(page: PageExcerpt | null, links: string[]) {
+  if (!page || links.length !== 1 || links[0].length > 600) return page;
+  try {
+    const u = new URL(links[0]);
+    if (u.protocol === "https:" && !u.port && !u.username && !u.password) return { ...page, officialHomepage: links[0] };
+  } catch { /* Malformed source supplies no identity evidence. */ }
+  return page;
+}
 export function extractDirectPage(
   kind: DirectPageKind, html: string, expectedUrl?: string, capture?: CaptureCourseLink,
 ): PageExcerpt | null {
@@ -164,7 +174,10 @@ export function extractDirectPage(
 
   const limits = { truncated: false };
   const text = kind === "tabelog-store" ? storeText($, limits) : kind === "tabelog-courses" ? courseText($, limits, capture) : officialText($, limits);
-  return pageExcerpt(title, text, limits);
+  const page = pageExcerpt(title, text, limits);
+  if (kind !== "tabelog-store") return page;
+  const rows = $(".rstinfo-table tr").filter((_, row) => line($(row).children("th").text()) === "ホームページ");
+  return rows.length === 1 ? attachHomepage(page, rows.children("td").find("a[href]").map((_, a) => $(a).attr("href")!).get()) : page;
 }
 
 export function renderedPageSelectors(kind: DirectPageKind): string[] {
@@ -246,5 +259,10 @@ export function extractRenderedDirectPage(
   const text = kind === "tabelog-store"
     ? renderedStoreText(visibleItems.map(({ text }) => text), limits)
     : renderedCourseText(visibleItems, limits, capture);
-  return pageExcerpt(title, text, limits);
+  const page = pageExcerpt(title, text, limits);
+  if (kind !== "tabelog-store") return page;
+  const rows = visibleItems.filter(item => /^ホームページ[\t\r\n]/.test(item.text.trim()));
+  if (rows.length !== 1 || !rows[0].html) return page;
+  const $ = load(rows[0].html, {}, false);
+  return attachHomepage(page, $("a[href]").map((_, a) => $(a).attr("href")!).get());
 }
