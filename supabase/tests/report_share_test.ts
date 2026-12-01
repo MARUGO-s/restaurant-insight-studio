@@ -4,22 +4,22 @@ import { handlePublicReportShare } from "../functions/restaurant-report-share/ha
 
 const url = "https://offline.invalid/functions/v1/restaurant-report-share";
 const token = "a".repeat(64);
-const request = (method = "GET", value = token) => new Request(url, { method, headers: { "X-Report-Share-Token": value } });
+const request = (method = "GET", value = token) => new Request(url, { method, headers: { "X-Report-Share-Token": value, "X-Report-View-Grant": "b".repeat(64) } });
 
-Deno.test("the public endpoint only looks up well-formed header tokens and forbids mutations", async () => {
+Deno.test("the public endpoint looks up only well-formed header capabilities and rejects unsupported requests", async () => {
   let lookups = 0;
   const lookup = () => { lookups++; return Promise.resolve(null); };
   for (const invalid of ["", "a".repeat(63), "X".repeat(64), "<html>"]) {
-    assert.equal((await handlePublicReportShare(request("GET", invalid), lookup)).status, 404);
+    assert.equal((await handlePublicReportShare(request("GET", invalid), lookup)).status, 403);
   }
-  assert.equal((await handlePublicReportShare(new Request(`${url}?token=${token}`), lookup)).status, 404);
+  assert.equal((await handlePublicReportShare(new Request(`${url}?token=${token}`), lookup)).status, 401);
   const options = await handlePublicReportShare(request("OPTIONS"), lookup);
   assert.equal(options.status, 204);
-  assert.equal(options.headers.get("Access-Control-Allow-Headers"), "x-report-share-token");
-  assert.equal((await handlePublicReportShare(request("POST"), lookup)).status, 405);
+  assert.equal(options.headers.get("Access-Control-Allow-Headers"), "content-type, x-report-share-token, x-report-view-grant");
+  assert.equal((await handlePublicReportShare(request("POST"), lookup)).status, 403);
   assert.equal((await handlePublicReportShare(request("DELETE"), lookup)).status, 405);
   assert.equal(lookups, 0);
-  assert.equal((await handlePublicReportShare(request(), lookup)).status, 404);
+  assert.equal((await handlePublicReportShare(request(), lookup)).status, 403);
   assert.equal(lookups, 1);
 });
 
@@ -62,7 +62,7 @@ Deno.test("legacy Markdown is viewable and structured data failures keep diagnos
   const response = await handlePublicReportShare(request(), () => row(legacy));
   assert.equal((await response.json()).report, legacy);
   for (const report of ['{"private"', '{"debug":"private"}']) {
-    assert.equal((await handlePublicReportShare(request(), () => row(report))).status, 404);
+    assert.equal((await handlePublicReportShare(request(), () => row(report))).status, 403);
   }
   const unavailable = await handlePublicReportShare(request(), () => Promise.reject(new Error(token)));
   assert.equal(unavailable.status, 503);
@@ -76,11 +76,19 @@ Deno.test("share management binds to the authenticated owner and generates a fre
   const savedEnv = Object.keys(settings).map((key) => [key, Deno.env.get(key)] as const);
   const savedFetch = globalThis.fetch;
   const calls: Record<string, unknown>[] = [];
+  const stored = {saved:"https://喫茶.invalid/店舗/朝凪",pages:[{url:"https://tabelog.com/tokyo/A1304/A130401/13999991/",homepage:"https://喫茶.invalid/店舗/朝凪",name:"朝凪珈琲",address:"東京都千代田区神田1-2-3"}]};
   let active: string | null = null;
   for (const [key, value] of Object.entries(settings)) Deno.env.set(key, value);
   globalThis.fetch = (target, options) => {
     const path = new URL(String(target)).pathname;
     if (path === "/auth/v1/user") return Promise.resolve(Response.json({ id: owner }));
+    if(path.endsWith('/restaurant_insight_question_source') || path.endsWith('/restaurant_insight_issue_question_share')) {
+      assert.equal(new Headers(options?.headers).get("apikey"), settings.SUPABASE_SERVICE_ROLE_KEY);
+      const args=JSON.parse(String(options?.body));assert.equal(args.p_user_id,owner);assert.equal(args.p_report_id,report);
+      if(path.endsWith('_source'))return Promise.resolve(Response.json(stored));
+      assert.deepEqual(args.p_snapshot,stored);assert.equal(args.p_proof.id,'13999991');assert.equal(args.p_proof.key,new URL(stored.saved).href.slice(8));
+      return Promise.resolve(Response.json({token,questionEnabled:true,internal:stored}));
+    }
     assert.equal(path, "/rest/v1/rpc/restaurant_insight_manage_report_share");
     assert.equal(new Headers(options?.headers).get("apikey"), settings.SUPABASE_SERVICE_ROLE_KEY);
     const args = JSON.parse(String(options?.body));
@@ -108,6 +116,9 @@ Deno.test("share management binds to the authenticated owner and generates a fre
     assert.equal((await handleApi(authRequest("report_share_status", owner))).status, 404);
     assert.deepEqual(await (await handleApi(authRequest("revoke_report_share"))).json(), { token: null });
     assert.ok(calls.every((call) => call.p_user_id === owner));
+    const first = await handleApi(new Request(url,{method:'POST',headers:{Authorization:'Bearer offline-user'},body:JSON.stringify({action:'create_question_share',reportId:report})}));
+    assert.equal(first.status,200);assert.deepEqual(await first.json(),{token,questionEnabled:true});
+    assert.equal((await handleApi(authRequest('create_question_share'))).status,400,'extra identity assertions rejected');
   } finally {
     globalThis.fetch = savedFetch;
     for (const [key, value] of savedEnv) if (value === undefined) Deno.env.delete(key); else Deno.env.set(key, value);

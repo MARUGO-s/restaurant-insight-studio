@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
 import { IntegratedReport, SourceLinks } from "./ReportView";
 
 export type SharedReport = {
@@ -6,32 +6,41 @@ export type SharedReport = {
   createdAt: string;
   report: string;
   reportSources: string[];
+  questionEnabled?: boolean;
 };
 
 export function shareTokenFromFragment(fragment: string) {
   return /^#[a-f0-9]{64}$/.test(fragment) ? fragment.slice(1) : null;
 }
 
-export async function loadSharedReport(baseUrl: string, token: string, signal: AbortSignal): Promise<SharedReport | null> {
+class ShareError extends Error {
+  constructor(readonly status: number) { super('Shared report request failed'); }
+}
+
+async function shareRequest(baseUrl: string, token: string, signal: AbortSignal, grant: string | null, body?: Record<string, string>) {
   const url = new URL("/functions/v1/restaurant-report-share", baseUrl);
   const response = await fetch(url, {
-    headers: { "X-Report-Share-Token": token },
+    method: body ? 'POST' : 'GET',
+    headers: { "X-Report-Share-Token": token, ...(grant ? { 'X-Report-View-Grant': grant } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
     credentials: "omit",
     redirect: "error",
     cache: "no-store",
     referrerPolicy: "no-referrer",
     signal,
   });
-  if (response.status === 404) return null;
-  if (!response.ok) throw new Error("Shared report unavailable");
-  const data: unknown = await response.json();
+  if (!response.ok) throw new ShareError(response.status);
+  return response.json() as Promise<unknown>;
+}
+
+function parseReport(data: unknown): SharedReport {
   if (!data || typeof data !== "object") throw new Error("Invalid report response");
   const { storeName, createdAt, report, reportSources } = data as Partial<SharedReport>;
   if (typeof storeName !== "string" || typeof createdAt !== "string" || !Number.isFinite(Date.parse(createdAt)) ||
     typeof report !== "string" || !report.trim() || !Array.isArray(reportSources) || !reportSources.every((value) => typeof value === "string")) {
     throw new Error("Invalid report response");
   }
-  return { storeName, createdAt, report, reportSources };
+  return { storeName, createdAt, report, reportSources, questionEnabled: (data as Partial<SharedReport>).questionEnabled === true };
 }
 
 function followReportSection(event: MouseEvent<HTMLElement>) {
@@ -47,7 +56,7 @@ function followReportSection(event: MouseEvent<HTMLElement>) {
   section.scrollIntoView();
 }
 
-export function SharedReportDocument({ data }: { data: SharedReport }) {
+export function SharedReportDocument({ data, children }: { data: SharedReport; children?: ReactNode }) {
   const date = new Intl.DateTimeFormat("ja-JP", { dateStyle: "long", timeStyle: "short", timeZone: "Asia/Tokyo" });
   return <main className="shared-report" onClick={followReportSection}>
     <header className="shared-report-header">
@@ -61,33 +70,148 @@ export function SharedReportDocument({ data }: { data: SharedReport }) {
         <summary>レポートの参照URLを見る</summary><SourceLinks sources={data.reportSources}/>
       </details>}
     </article>
+    {children}
   </main>;
 }
 
-type ViewState = { status: "loading" | "unavailable" | "error" } | { status: "ready"; report: SharedReport };
+const EXPIRED = '閲覧の有効期限が切れたか、閲覧できなくなりました。パスワードをもう一度入力してください。';
+const VIEW_DURATION = 30 * 60 * 1000;
+type Access = { grant: string; until: number; report: SharedReport };
+
+function Unavailable() {
+  return <main className="shared-report shared-report-message"><h1>店舗分析レポート</h1><p role="status">この共有リンクではレポートを閲覧できません。</p></main>;
+}
+
+function ReportVisit({ baseUrl, token }: { baseUrl: string; token: string }) {
+  const [access, setAccess] = useState<Access | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [question, setQuestion] = useState('');
+  const [remaining, setRemaining] = useState<number | 'unknown' | null>(null);
+  const [refreshKey, refreshQuota] = useState(0);
+  const [answers, setAnswers] = useState<{ question: string; answer: string }[]>([]);
+  const password = useRef<HTMLInputElement>(null);
+  const active = useRef<AbortController | null>(null);
+  const lock = useCallback((message: string) => {
+    active.current?.abort(); active.current = null;
+    setBusy(false); setRemaining(null); setAccess(null); setQuestion(''); setAnswers([]); setError(message);
+    document.title = '店舗分析レポート';
+  }, []);
+  useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
+  useEffect(() => {
+    if (!access) return;
+    const check = () => { if (Date.now() >= access.until) lock(EXPIRED); };
+    const timeout = window.setTimeout(() => lock(EXPIRED), Math.max(0, access.until - Date.now()));
+    document.addEventListener('visibilitychange', check);
+    window.addEventListener('focus', check);
+    return () => { clearTimeout(timeout); document.removeEventListener('visibilitychange', check); window.removeEventListener('focus', check); };
+  }, [access, lock]);
+
+  // Read the effective allowance from the server, never infer it from this tab's answers.
+  useEffect(() => {
+    if (!access?.report.questionEnabled || busy) return;
+    let disposed = false, pending: AbortController | null = null;
+    async function refresh() {
+      if (disposed || !access || active.current || document.hidden) return;
+      if (Date.now() >= access.until) { lock(EXPIRED); return; }
+      pending?.abort();
+      const request = new AbortController(); pending = request;
+      const timeout = window.setTimeout(() => request.abort(), 10_000);
+      const current = () => !disposed && pending === request && !active.current;
+      try {
+        const data = await shareRequest(baseUrl, token, request.signal, access.grant, { action: 'quota' });
+        if (!current()) return;
+        const n = data && typeof data === 'object' && 'remaining' in data ? data.remaining : null;
+        setRemaining(typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 10 ? n : 'unknown');
+      } catch (e) {
+        if (!current()) return;
+        if (e instanceof ShareError && [401,403,404].includes(e.status)) lock(EXPIRED);
+        else setRemaining('unknown');
+      } finally { clearTimeout(timeout); }
+    }
+    void refresh();
+    const tick = window.setInterval(refresh, 60_000);
+    const dayMs = 86_400_000;
+    const midnight = window.setTimeout(refresh, dayMs - (Date.now() + 9 * 3_600_000) % dayMs + 50);
+    window.addEventListener('focus', refresh); document.addEventListener('visibilitychange', refresh);
+    return () => { disposed = true; pending?.abort(); clearTimeout(midnight); clearInterval(tick);
+      window.removeEventListener('focus', refresh); document.removeEventListener('visibilitychange', refresh); };
+  }, [access, baseUrl, token, busy, lock, refreshKey]);
+
+  // One active request per visit, including synchronous repeat submits before a render.
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (active.current || shareTokenFromFragment(window.location.hash) !== token) return;
+    const opened = !!access;
+    if (access && Date.now() >= access.until) { lock(EXPIRED); return; }
+    if (access ? !access.report.questionEnabled || typeof remaining !== 'number' || remaining <= 0 || !question.trim() : !password.current?.value) return;
+    const controller = new AbortController();
+    active.current = controller; setBusy(true); setError(''); if (opened) setRemaining(null);
+    const current = () => active.current === controller && shareTokenFromFragment(window.location.hash) === token;
+    const timeout = window.setTimeout(() => controller.abort(), opened ? 120_000 : 30_000);
+    try {
+      if (!access) {
+        const until = Date.now() + VIEW_DURATION;
+        const pending = shareRequest(baseUrl, token, controller.signal, null, { action: 'open', password: password.current!.value });
+        password.current!.value = '';
+        const response = await pending;
+        if (!current()) return;
+        if (!response || typeof response !== 'object' || !('grant' in response) || typeof response.grant !== 'string' || response.grant.length !== 64 || !/^[a-f0-9]{64}$/.test(response.grant)) throw new Error('Invalid grant');
+        const grant = response.grant;
+        const report = parseReport(await shareRequest(baseUrl, token, controller.signal, grant));
+        if (!current()) return;
+        if (Date.now() >= until) { lock(EXPIRED); return; }
+        document.title = `${report.storeName} | 店舗分析レポート`;
+        setAccess({ grant, until, report });
+      } else {
+        const text = question.trim();
+        const response = await shareRequest(baseUrl, token, controller.signal, access.grant, { action: 'question', question: text, requestId: crypto.randomUUID() });
+        if (!current()) return;
+        if (Date.now() >= access.until) { lock(EXPIRED); return; }
+        if (!response || typeof response !== 'object' || !('answer' in response) || typeof response.answer !== 'string' || !response.answer.trim()) throw new Error('Invalid answer');
+        const answer = response.answer;
+        setAnswers(previous => [...previous, { question: text, answer }]); setQuestion('');
+      }
+    } catch (e) {
+      if (!current()) return;
+      const status = e instanceof ShareError ? e.status : 0;
+      if (status === 404) { lock(''); setUnavailable(true); }
+      else if (status === 401 || status === 403) lock(opened ? EXPIRED : 'レポートを開けませんでした。閲覧パスワードと共有リンクを確認してください。');
+      else if (status === 429) setError(opened ? '本日の質問回数の上限に達しました。' : '試行回数が制限されています。時間をおいてお試しください。');
+      else if (opened) setError(status === 409 ? 'この質問はすでに受け付けたか、処理中です。自動では再送しません。' : '回答を確認できませんでした。質問は自動では再送しません。');
+      else setError('レポートを開けませんでした。時間をおいてお試しください。');
+    } finally {
+      clearTimeout(timeout);
+      if (active.current === controller) { active.current = null; setBusy(false); }
+    }
+  }
+
+  if (unavailable) return <Unavailable/>;
+  if (!access) return <main className="shared-report shared-report-message"><section className="panel share-opener">
+    <span className="panel-kicker">SHARED REPORT</span><h1>店舗分析レポート</h1>
+    <p id="share-open-help">共有元から案内された閲覧パスワードを入力してください。</p>
+    <form onSubmit={submit} autoComplete="off"><label htmlFor="share-password">閲覧パスワード</label>
+      <input id="share-password" ref={password} type="password" autoComplete="off" aria-describedby="share-open-help" required disabled={busy}/>
+      <button className="primary-button" disabled={busy}>{busy ? '確認しています…' : 'レポートを開く'}</button>
+    </form>{error && <p role="alert">{error}</p>}
+  </section></main>;
+  return <SharedReportDocument data={access.report}>{access.report.questionEnabled && <section className="panel qa-panel share-followup" aria-labelledby="share-question-title">
+    <div className="qa-heading"><div><span className="panel-kicker">REPORT FOLLOW-UP</span><h3 id="share-question-title">レポートに質問する</h3></div></div>
+    <p>AIは公開されたレポート本文だけをもとに回答します。質問と回答はこのタブだけに表示されます。個人情報は入力しないでください。</p>
+    <p>上限は1リンク10回／日、全体では対象店舗数×10回／日（日本時間）。質問を許可した有効なリンクがある店舗だけを数え、同じ店舗に複数のリンクがあっても1店舗とします。</p>
+    <div className="conversation" aria-live="polite">{answers.map((item, i) => <div key={i} className="qa-pair"><div className="question-bubble">{item.question}</div><div className="answer-bubble">{item.answer}</div></div>)}</div>
+    <div className="share-question-limit" id="share-question-limit" aria-live="polite" aria-atomic="true">
+      <strong>{typeof remaining === 'number' ? `今日はあと${remaining}回` : remaining === 'unknown' ? '残り回数を確認できません' : '残り回数を確認中…'}</strong>
+      <span>このリンクからの質問は1日10回までです（日本時間）。</span>
+      {remaining === 0 && <span>本日の質問枠を使い切りました。</span>}
+      {remaining === 'unknown' && <button type="button" onClick={() => refreshQuota(v => v+1)}>残り回数を再確認</button>}
+    </div>
+    <form className="question-form" onSubmit={submit} autoComplete="off"><input aria-label="質問" aria-describedby="share-question-limit" placeholder="施策の根拠や優先順位を質問…" maxLength={2000} disabled={busy} value={question} onChange={e => setQuestion(e.target.value)}/><button disabled={busy || typeof remaining !== 'number' || remaining <= 0 || !question.trim()}>{busy ? '回答中…' : '送信　↗'}</button></form>
+    {error && <p role="alert">{error}</p>}
+  </section>}</SharedReportDocument>;
+}
 
 export function SharedReportPage({ baseUrl, token }: { baseUrl: string; token: string | null }) {
-  const [state, setState] = useState<ViewState>({ status: "loading" });
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    if (!token) return;
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => { controller.abort(); setState({ status: "error" }); }, 15_000);
-    void loadSharedReport(baseUrl, token, controller.signal).then((report) => {
-      if (controller.signal.aborted) return;
-      if (report) document.title = `${report.storeName} | 店舗分析レポート`;
-      setState(report ? { status: "ready", report } : { status: "unavailable" });
-    }, () => { if (!controller.signal.aborted) setState({ status: "error" }); }).finally(() => window.clearTimeout(timeout));
-    return () => { window.clearTimeout(timeout); controller.abort(); };
-  }, [baseUrl, token, attempt]);
-
-  if (state.status === "ready" && token) return <SharedReportDocument data={state.report}/>;
-  return <main className="shared-report shared-report-message">
-    <h1>店舗分析レポート</h1>
-    {!token || state.status === "unavailable" ? <p role="status">この共有リンクではレポートを閲覧できません。</p>
-      : state.status === "error" ? <>
-        <p role="alert">接続できませんでした。時間をおいてもう一度お試しください。</p>
-        <button type="button" onClick={() => { setState({ status: "loading" }); setAttempt(attempt + 1); }}>再読み込み</button>
-      </> : <p role="status">レポートを読み込んでいます。</p>}
-  </main>;
+  return token ? <ReportVisit key={`${baseUrl}:${token}`} baseUrl={baseUrl} token={token}/> : <Unavailable/>;
 }

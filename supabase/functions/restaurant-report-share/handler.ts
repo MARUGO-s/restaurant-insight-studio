@@ -1,10 +1,11 @@
-import { createClient } from "npm:@supabase/supabase-js@2.116.0";
+import { answerSharedQuestion } from "./question.ts";
+import { boundedJson, rpc } from "./transport.ts";
 import { reportShareTokenPattern } from "../_shared/report-share-token.ts";
 
 const responseHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "x-report-share-token",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Allow-Headers": "content-type, x-report-share-token, x-report-view-grant",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Cache-Control": "no-store",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
@@ -27,6 +28,30 @@ function publicSourceUrls(value: unknown) {
       return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password;
     } catch { return false; }
   });
+}
+
+// Match the public renderer's five numeric chart formats; never copy arbitrary keys.
+function publicChart(raw: unknown) {
+  if (!isRecord(raw) || !Array.isArray(raw.rows) || !raw.rows.length || raw.rows.length > 100) return;
+  const { kind, denominator } = raw;
+  const measure = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER;
+  if (kind !== "scores" && kind !== "spend" && kind !== "distribution" && kind !== "topics" && kind !== "photos") return;
+  if (denominator !== undefined && (!measure(denominator) || !Number.isInteger(denominator) || !denominator)) return;
+  const rows = [];
+  for (const entry of raw.rows) {
+    if (!isRecord(entry)) return;
+    const { label, value, secondary } = entry;
+    if (typeof label !== "string" || !label.trim() || label.length > 120 || /\p{Cc}/u.test(label) || !measure(value)) return;
+    if (kind === "spend") {
+      if (!measure(secondary)) return;
+      rows.push({ label, value, secondary });
+    } else {
+      if (secondary !== undefined || (kind === "scores" ? value > 5 : !Number.isInteger(value) || !denominator || value > denominator)) return;
+      rows.push({ label, value });
+    }
+  }
+  if (kind === "distribution" && (rows.length !== 9 || rows.reduce((n, row) => n + row.value, 0) !== denominator)) return;
+  return { kind, rows, denominator };
 }
 
 function integratedReport(text: string) {
@@ -57,7 +82,7 @@ function integratedReport(text: string) {
       sources: publicSourceUrls(coverage.sources),
     })),
     detailSections: records(report.detailSections).map((section) => ({
-      ...textFields(section, ["title", "body"]), columns: strings(section.columns),
+      ...textFields(section, ["title", "body"]), columns: strings(section.columns), chart: publicChart(section.chart),
       rows: Array.isArray(section.rows) ? section.rows.filter(Array.isArray).map((row) => row.map((cell) =>
         typeof cell === "string" || typeof cell === "number" ? cell : "")) : [],
       sources: publicSourceUrls(section.sources),
@@ -70,28 +95,60 @@ function integratedReport(text: string) {
   });
 }
 
-async function lookupReport(token: string) {
-  const db = createClient(Deno.env.get("SUPABASE_URL") ?? "", Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "", {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-  const { data, error } = await db.rpc("restaurant_insight_read_report_share", { p_token: token });
-  if (error) throw error;
-  return data;
+const lookupReport = (token: string, grant: string) => rpc("restaurant_insight_read_open_share", { p_token: token, p_grant: grant });
+const empty = (status: number) => new Response(null, {status, headers: responseHeaders});
+const failure = (status: unknown) => empty(status === "denied" || status === "unavailable" ? 403 : status === "limited" ? 429 : status === "duplicate" ? 409 : 503);
+const exactKeys = (body: Record<string,unknown>, keys: string[]) => Object.keys(body).length === keys.length && keys.every(k=>Object.hasOwn(body,k));
+const capability = (s: unknown): s is string => typeof s === "string" && s.length === 64 && reportShareTokenPattern.test(s);
+
+const uuid = (s: unknown): s is string => typeof s === "string" && s.length === 36 && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(s);
+
+function projectShare(row: unknown) {
+  if (!isRecord(row) || typeof row.storeName !== "string" || typeof row.createdAt !== "string" || typeof row.report !== "string") return null;
+  const report = integratedReport(row.report);
+  return report?.trim() ? {storeName: row.storeName, createdAt: row.createdAt, report, reportSources: publicSourceUrls(row.reportSources),
+    ...(row.questionEnabled === true ? { questionEnabled: true } : {})} : null;
 }
 
-export async function handlePublicReportShare(request: Request, lookup: (token: string) => Promise<unknown> = lookupReport) {
+export async function handlePublicReportShare(request: Request, lookup = lookupReport) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: responseHeaders });
-  if (request.method !== "GET") return json({ error: "閲覧にはGETを使用してください。" }, 405, { "Allow": "GET, OPTIONS" });
-  const notFound = () => json({ error: "共有レポートを閲覧できません。" }, 404);
-  const token = request.headers.get("X-Report-Share-Token") ?? "";
-  if (!reportShareTokenPattern.test(token)) return notFound();
+  if (request.method !== "GET" && request.method !== "POST") return json({error:"利用できない操作です。"}, 405, { Allow: "GET, POST, OPTIONS" });
+  const token = request.headers.get("X-Report-Share-Token"), grant = request.headers.get("X-Report-View-Grant");
   try {
-    const row = await lookup(token);
-    if (!isRecord(row) || typeof row.storeName !== "string" || typeof row.createdAt !== "string" || typeof row.report !== "string") return notFound();
-    const report = integratedReport(row.report);
-    if (!report?.trim()) return notFound();
-    return json({ storeName: row.storeName, createdAt: row.createdAt, report, reportSources: publicSourceUrls(row.reportSources) }, 200);
-  } catch {
-    return json({ error: "共有レポートを読み込めませんでした。" }, 503);
-  }
+    if (request.method === "GET") {
+      if (!grant) return empty(401);
+      if (!capability(token) || !capability(grant)) return empty(403);
+      const share = projectShare(await lookup(token, grant));
+      return share ? json(share,200) : empty(403);
+    }
+    if (!capability(token) || request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "application/json") return empty(403);
+    const body = await boundedJson(request, 8192).catch(()=>null);
+    if (!isRecord(body)) return empty(403);
+    if (body.action === "open" && exactKeys(body,["action","password"])) {
+      if (typeof body.password !== "string" || !body.password || new TextEncoder().encode(body.password).byteLength > 72 || body.password.includes("\u0000")) return empty(403);
+      const result = await rpc("restaurant_insight_open_share", {p_token:token,p_password:body.password});
+      if (!isRecord(result)) return empty(503);
+      if (result.status !== "ok") return failure(result.status);
+      return capability(result.grant) ? json({grant:result.grant},200) : empty(503);
+    }
+    if (body.action === "quota" && exactKeys(body,["action"])) {
+      if (!capability(grant)) return empty(403);
+      const result = await rpc("restaurant_insight_shared_question_remaining", {p_token:token,p_grant:grant});
+      if (!isRecord(result)) return empty(503);
+      if (result.status === "denied") return empty(403);
+      const n = result.remaining;
+      return typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 10 ? json({remaining:n},200) : empty(503);
+    }
+    if (body.action === "question" && exactKeys(body,["action","question","requestId"])) {
+      if (!capability(grant) || !uuid(body.requestId) || typeof body.question !== "string" || body.question.length > 2000 || !body.question.trim()) return empty(403);
+      const gate = await rpc("restaurant_insight_reserve_shared_question", {p_token:token,p_grant:grant,p_request_id:body.requestId});
+      if (!isRecord(gate)) return empty(503);
+      if (gate.status !== "ok") return failure(gate.status);
+      if (!uuid(gate.userId) || !uuid(gate.reportId)) return empty(503);
+      const share = projectShare(await lookup(token,grant));
+      if (!share?.questionEnabled) return empty(403);
+      return json({answer: await answerSharedQuestion(share, body.question, token, grant, gate.userId, gate.reportId)}, 200);
+    }
+    return empty(403);
+  } catch { return empty(503); }
 }

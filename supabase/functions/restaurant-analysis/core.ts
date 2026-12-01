@@ -5,6 +5,7 @@ import { validateReportIntegrity } from "./report-integrity.ts";
 import { recoverClaimQuotations } from "./claim-quotation-recovery.ts";
 import { type DirectPage, directPageEvidence, directPageReceipts, loadDirectPages, verifyTabelogCourseSources } from "./direct-pages.ts";
 import { googleMapsPlacePath } from "./google-maps-profile.ts";
+import { issueQuestionShare } from "./question-share-issuance.mjs";
 import { newReportShareToken } from "../_shared/report-share-token.ts";
 import { officialDisplayName, officialDisplayUrl, storeIdentityKey } from "./store-identity.ts";
 import { normalizeMergeSites } from "./merge-sites.ts";
@@ -1513,6 +1514,15 @@ export async function handleApi(req: Request) {
     if (authError || !auth.user) return json({ error: "ログインし直してください" }, 401);
     const input = await req.json();
     const userId = auth.user.id;
+    if (input.action === "create_question_share") {
+      if (Object.keys(input).length !== 2 || !Object.hasOwn(input,"reportId")) return json({error:"指定内容を確認してください。"},400);
+      const reportId=reportIdFor(input.reportId);
+      const admin=serviceDb();
+      try {
+        const share=await issueQuestionShare(userId,reportId,(name:string,args:Record<string,unknown>)=>rpc(admin,name,args));
+        return share ? json(share) : json({error:"レポートが見つかりません。"},404);
+      } catch { return json({error:"共有の状態を再確認してください。"},503); }
+    }
     const shareAction = reportShareActions.get(input.action);
     if (shareAction) {
       const share = await manageReportShare(serviceDb(), userId, input, shareAction);

@@ -12,7 +12,7 @@ export type DirectPageReceipt = {
   reason?: string;
   truncated?: boolean;
 };
-export type DirectPage = DirectPageReceipt & { text?: string; courseDetailUrls?: string[] };
+export type DirectPage = DirectPageReceipt & { text?: string; courseDetailUrls?: string[]; officialHomepage?: string };
 type BrowserRunConfig = { accountId: string; token: string };
 type BrowserTiming = { now: () => number; sleep: (milliseconds: number) => Promise<void> };
 type BrowserRateLimit = { waitMs: number; reason: string };

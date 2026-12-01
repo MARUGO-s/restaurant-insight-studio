@@ -13,6 +13,19 @@
 .shared-report-message h1 { font-size: 24px; }
 .shared-report-message p { line-height: 1.7; }
 .shared-report-message button { padding: 8px 14px; background: #fff; color: #344a3b; border: 1px solid #acb7a7; border-radius: 6px; }
+.share-opener { max-width: 30rem; margin: 8vh auto; padding: clamp(20px,4vw,34px); }
+.share-opener form { display: grid; gap: 8px; }
+.share-opener label { font-weight: 650; }
+.share-opener input { width: 100%; min-width: 0; padding: 10px; border: 1px solid #acb7a7; border-radius: 6px; font: inherit; }
+.share-opener button { color: #fff; background: #344a3b; }
+.share-followup { margin-top: 20px; }
+.share-followup > p { color: #52644f; font-size: 13px; line-height: 1.7; }
+.share-followup .answer-bubble, .share-followup .question-bubble { white-space: pre-wrap; overflow-wrap: anywhere; }
+.share-followup > .share-question-limit { margin: 12px 0 4px; font-size: 15px; color: #344a3b; }
+.share-question-limit strong { display: block; font-size: 1.25rem; font-variant-numeric: tabular-nums; }
+.share-question-limit span { display: block; font-size: 0.8125rem; }
+.share-question-limit + .question-form { margin-top: 0; }
+.shared-report [role="alert"] { color: #893d31; }
 @media print {
   .shared-report { width: 100%; padding: 0; }
   .shared-report-message button { display: none; }

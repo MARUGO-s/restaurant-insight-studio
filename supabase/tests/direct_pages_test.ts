@@ -39,6 +39,16 @@ function storefrontPage() {
   </table>`, "ビストロ サヴァサヴァ 店舗情報 - 食べログ");
 }
 
+Deno.test("new store identity evidence comes from the retrieved listing homepage field only", async () => {
+  const official="https://喫茶.invalid/店舗/朝凪";
+  const html=`<table class="rstinfo-table"><tr><th>店名</th><td>朝凪珈琲</td></tr><tr><th>住所</th><td>東京都千代田区神田1-2-3</td></tr><tr><th>ホームページ</th><td><a href="${official}">${official}</a></td></tr></table><a href="https://irrelevant.invalid/">関連店舗</a>`;
+  const {get,calls}=directFetch({[storeUrl]:()=>htmlResponse(html,"朝凪珈琲 - 食べログ"),[courseUrl]:()=>coursesPage()});
+  const pages=await loadDirectPages(official, selectedTabelog, get);
+  assert.equal((pages.find(p=>p.kind==='tabelog-store') as {officialHomepage?:string})?.officialHomepage, official);
+  assert.ok(!calls.includes(official),'issuance evidence must not fetch a new official host');
+  assert.ok(!JSON.stringify(directPageReceipts(pages)).includes('officialHomepage'),'extra evidence stays out of report receipts');
+});
+
 function coursesPage(links: string[] = [], outsideCard = "") {
   return htmlResponse(`<div class="course-list">
     <article class="rstdtl-course-list">
