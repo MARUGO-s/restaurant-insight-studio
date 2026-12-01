@@ -77,6 +77,396 @@ async function test(c){
   await firstChoice(c,oldStore);
   await gates(c,id,tok,before,historic);
   await ownerStatus(c);
+  await questionHistory(c);
+}
+async function questionHistory(c) {
+  const owner=crypto.randomUUID();
+  await c.query('insert into auth.users(id) values ($1)',[owner]);
+  const rpcName='public.restaurant_insight_question_history';
+  const file=path.join(migrations,'20261201041000_restaurant_insight_question_history.sql');
+  if(fs.existsSync(file)) await c.query(fs.readFileSync(file,'utf8'));
+  check(await scalar(c,'select to_regprocedure($1) is not null',[rpcName+'(text,text,uuid)']),'missing history RPC');
+  for(const role of ['anon','authenticated','service_role']) {
+    check(await scalar(c,"select has_function_privilege($1,$2,'EXECUTE')",[role,rpcName+'(text,text,uuid)'])===(role==='service_role'),'history service-only ACL: '+role);
+  }
+  for(const table of ['runs','reports','jobs','cost_events','synthesis_regenerations']) {
+    for(const privilege of ['INSERT','UPDATE','DELETE','TRUNCATE']) {
+      check(!await scalar(c,"select has_table_privilege('authenticated',$1,$2)",[`public.restaurant_insight_${table}`,privilege]),`authenticated cannot ${privilege} provenance table ${table}`);
+    }
+  }
+  await c.query('delete from ris_share_gate.open_attempts; delete from ris_share_gate.reservations;');
+  const pass=crypto.randomBytes(24).toString('hex');
+  await c.query("insert into vault.fixture_secret(name,cipher) values('ris_share_qa_verifier_v1',extensions.pgp_sym_encrypt(extensions.crypt($1,extensions.gen_salt('bf',10)),'disposable-fixture-key'))",[pass]);
+  const url='https://bar-maru5.com/';
+  const baseInput=(store=url)=>({storeName:'Fixture',storeUrl:store,groupName:null,selectedSites:[{id:'tabelog',name:'食べログ',url:''}]});
+  // Real producer helpers and SQL queue/claim/checkpoint/finalization; provider content
+  // and the metering DTOs are deterministic offline fixtures, never provider calls.
+  const {loadReferenceFilesForRun}=await import('../supabase/functions/restaurant-analysis/reference-files.ts');
+  const {COVERAGE_TOPICS,planSocialResearch,reuseInfo,mergeDelta,updateSummary}=await import('../supabase/functions/restaurant-analysis/social-reuse.ts');
+  const referenceDb=(data,error=null)=>({from(name){
+    check(name==='restaurant_insight_reference_files','producer uses its real reference table');
+    return {select(){return this;},is(){return this;},eq(){return this;},order(){return {data,error};}};
+  }});
+  const refs=await loadReferenceFilesForRun(referenceDb([]),['tabelog']);
+  check(JSON.stringify(refs)==='{"referencePrompt":"","referenceFilesUsed":[]}','actual producer default is empty prompt plus empty metadata array');
+  const privateRefs=await loadReferenceFilesForRun(referenceDb([
+    {id:'private-id',title:'private-title',category:'other',target_sites:['tabelog'],content:'PRIVATE NOTE'},
+    {id:'other-id',title:'not-applicable',category:'other',target_sites:['retty'],content:'UNUSED NOTE'},
+  ]),['tabelog']);
+  check(privateRefs.referenceFilesUsed.length===1 && privateRefs.referencePrompt.includes('PRIVATE NOTE'),'actual producer can use only a subset of private references');
+  let propagated=false;
+  const unavailable=new Error('reference lookup unavailable');
+  try { await loadReferenceFilesForRun(referenceDb(null,unavailable),['tabelog']); } catch(e) { propagated=e===unavailable; }
+  check(propagated,'producer aborts on a reference query error instead of inventing a clean default');
+
+  const now=new Date(), priorAt=new Date(now.getTime()-86400000), keyChecks=[
+    'required_sections','selected_site_coverage','finding_action_links','action_completion_criteria','source_traceability','claim_reviews',
+  ];
+  const socialSources=['https://x.com/fixture/status/123'];
+  const scopes=['social_recent','social_history'];
+  const digest=text=>crypto.createHash('sha256').update(text).digest('hex');
+  async function claim(id) {
+    const dispatch=crypto.randomBytes(32).toString('hex');
+    await c.query(`update public.restaurant_insight_jobs set dispatched_at=now(),dispatch_token_hash=$2,next_attempt_at=now() where id=$1`,[id,digest(dispatch)]);
+    const result=await service('public.restaurant_insight_claim_job',id,dispatch);
+    check(result?.job?.id===id,'native worker claim accepted');
+    return result.job;
+  }
+  async function receipt(user,j,costId,operation,provider,metadata) {
+    await c.query(`insert into public.restaurant_insight_cost_events
+      (id,user_id,run_id,job_id,attempt_number,operation,provider,model,request_status,measurement_status,pricing_as_of,request_metadata)
+      values($1,$2,$3,$4,$5,$6,$7,'offline fixture','succeeded','partial',current_date,$8)`,
+    [costId,user,j.run_id,j.id,j.attempts,operation,provider,metadata]);
+  }
+  const checkpoint=(job,output)=>service('public.restaurant_insight_checkpoint_job',job.id,job.lease_token,JSON.stringify(output));
+  const finish=(job,output,error=null,retryable=false)=>service('public.restaurant_insight_finish_job',job.id,job.lease_token,output===null?null:JSON.stringify(output),error,retryable);
+  async function finalizeOffline(input,agents,draft,keyMessage) {
+    // Run the real verifier/finalizer in Node without opening a Supabase client,
+    // making any network request, or requiring Edge-only npm resolution.
+    const {registerHooks,stripTypeScriptTypes}=require('node:module');
+    const {fileURLToPath}=require('node:url');
+    const imports={
+      'npm:@supabase/supabase-js@2.116.0':'createClient',
+      'npm:cheerio@1.1.2/slim':'load',
+    };
+    const hook=registerHooks({
+      resolve(specifier,context,next){
+        const binding=Object.hasOwn(imports,specifier)?imports[specifier]:null;
+        return binding?{shortCircuit:true,url:`data:text/javascript,export function ${binding}(){throw new Error("unexpected Edge dependency in fixture")}`}:next(specifier,context);
+      },
+      load(url,context,next){
+        if(!url.endsWith('/supabase/functions/restaurant-analysis/core.ts')) return next(url,context);
+        const source=stripTypeScriptTypes(fs.readFileSync(fileURLToPath(url),'utf8'),{mode:'transform',sourceUrl:url});
+        return {format:'module',source,shortCircuit:true};
+      },
+    });
+    const originalFetch=globalThis.fetch, previousDeno=globalThis.Deno;
+    let attemptedFetch=false;
+    globalThis.fetch=async()=>{attemptedFetch=true;throw new Error('unexpected fetch in finalizer');};
+    globalThis.Deno={env:{get:()=>undefined}};
+    try {
+      const {finalizeSynthesis}=await import('../supabase/functions/restaurant-analysis/core.ts');
+      const {qualityReport,evidenceUrl}=await import('../supabase/tests/report_quality_fixture.ts');
+      const {withIntegrityReviews}=await import('../supabase/tests/report_integrity_fixture.ts');
+      const report=withIntegrityReviews({...qualityReport(),keyMessage},agents.map(a=>({...a,text:a.text.split('\n')[0]})));
+      const text=JSON.stringify({critique:'公開資料の記述を照合。',report});
+      const saved=await finalizeSynthesis(input,agents,{...draft,text,toolSources:[evidenceUrl]});
+      check(!attemptedFetch && JSON.parse(saved.report_row.report).qualityGate.version===3,'real verifier and writer output, no fetch');
+      return saved;
+    } finally {
+      globalThis.fetch=originalFetch;
+      if(previousDeno===undefined) delete globalThis.Deno; else globalThis.Deno=previousDeno;
+      hook.deregister();
+    }
+  }
+  async function writer(text,{user=owner,store=url,date='2026-11-20',doc={},references=refs,socialPlan,retryScope,socialText,realFinalize=false}={}) {
+    const input={...baseInput(store),...references};
+    const runId=await service('public.restaurant_insight_queue_run',user,JSON.stringify(input));
+    const byKey=Object.fromEntries((await c.query('select job_key,id from public.restaurant_insight_jobs where run_id=$1',[runId])).rows.map(j=>[j.job_key,j.id]));
+    const research={};
+    for(const key of ['market','gourmet',...scopes]) {
+      let job=await claim(byKey[key]);
+      if(key===retryScope) {
+        check(await checkpoint(job,{text:'PRIVATE CHECKPOINT NOTE',sources:socialSources,partial:true}),'partial checkpoint recorded');
+        check((await finish(job,null,'partial',true)).status==='pending','retry keeps the earlier checkpoint');
+        job=await claim(byKey[key]);
+        check(job.attempts===2 && job.output.text==='PRIVATE CHECKPOINT NOTE','full retry would receive previous text');
+      }
+      const social=scopes.includes(key), market=key==='market';
+      const agentProvider=social?'xAI Grok':market?'OpenAI · GPT-6.1 Terra':'Google Gemini';
+      const provider=social?'xAI':market?'OpenAI':'Google Gemini';
+      const costId=crypto.randomUUID(), responseId=`resp_${key}_${costId}`;
+      let output={id:social?'social':key,provider:agentProvider,status:'done',text:(social&&socialText)||`${key} fixture`,sources:social?socialSources:[],
+        toolSources:social?socialSources:[],partial:false,costId,xSearchPerformed:social,responseId,responseStatus:social||market?'completed':null};
+      const metadata={request_phase:'finished',response_status:output.responseStatus,provider_response_id:responseId,http_status:200};
+      if(social) {
+        const plan=socialPlan?.(key,input) || planSocialResearch(input,user,key,now,undefined,job.attempts);
+        const inherited=plan.mode==='incremental' ? mergeDelta(plan,{text:'new public observation',sources:[]},{
+          identityMatch:true,baselineAdequate:true,counterevidenceReviewed:true,needsFullResearch:false,
+          coverage:Object.fromEntries(COVERAGE_TOPICS.map(topic=>[topic,'retained'])),searchTerms:['fixture'],gaps:[],
+        }) : {reuse:reuseInfo(plan,output.sources),...(key===retryScope?{text:'new response containing PRIVATE CHECKPOINT NOTE'}:{})};
+        output={...output,...inherited,researchComplete:true};
+        Object.assign(metadata,{research_version:1,research_mode:plan.mode,research_reason:plan.reason,baseline_report_id:plan.baseline?.reportId??null,
+          baseline_run_id:plan.baseline?.runId??null,full_research_at:plan.fullResearchAt,search_from_date:plan.fromDate??null,search_to_date:plan.toDate});
+        check(await checkpoint(job,output),'completed social checkpoint recorded');
+      } else if(!market) Object.assign(output,{directPages:[],menuInventory:[]});
+      await receipt(user,job,costId,social?key:market?'market_research':'gourmet_research',provider,metadata);
+      check((await finish(job,output)).status==='done','native research finish accepted');
+      research[key]=output;
+    }
+    const job=await claim(byKey.synthesis), costId=crypto.randomUUID(), responseId=`resp_synthesis_${costId}`;
+    const recent=research.social_recent, past=research.social_history;
+    const agents=[research.market,research.gourmet,{id:'social',provider:'xAI Grok',status:'done',researchUpdates:[recent.reuse,past.reuse],
+      text:`調査の更新履歴\n${updateSummary(recent.reuse,'最近の体験')}\n${updateSummary(past.reuse,'過去の体験・発信')}\n保存済み記録と今回の差分を合わせて検討する。古い体験を今回取得した声や現在の運用と断定しない。前回の反例を落とさず、更新情報と矛盾すれば時点・制約を示す。\n## 最近の体験\n${recent.text}\n\n## 過去の体験・発信との比較\n${past.text}`,
+      sources:[...new Set([...recent.sources,...past.sources])]}];
+    const narrative={keyFindings:[],keyMessage:text,...doc};
+    const critique='fixture critique', raw=JSON.stringify({critique,report:narrative});
+    const synthesisDraft={version:1,requiredReportVersion:3,text:raw,toolSources:[],costId,responseId,responseStatus:'completed'};
+    const sourceRecovery={version:1,status:'unchanged',originalSha256:digest(raw),costId,additionalGenerations:0,corrections:[],checkedAt:now.toISOString()};
+    const fixture={synthesisDraft,synthesisComplete:true,sourceRecovery,report_row:{store_name:input.storeName,store_url:input.storeUrl,
+      group_name:input.groupName,selected_sites:input.selectedSites,agents,critique,critique_sources:[],
+      report:JSON.stringify({...narrative,qualityGate:{version:3,checkedAt:sourceRecovery.checkedAt,checks:keyChecks},productInventory:[]}),report_sources:[]}};
+    const output={...(realFinalize?await finalizeOffline(input,agents,synthesisDraft,text):fixture),backgroundSynthesisPending:false};
+    await receipt(user,job,costId,'fact_check_synthesis','OpenAI',{synthesis_background:true,request_phase:'finished',response_status:'completed',provider_response_id:responseId,http_status:200});
+    check(await checkpoint(job,{backgroundSynthesisPending:true}),'background marker initially armed');
+    check(await checkpoint(job,{...output,backgroundSynthesisPending:true}),'writer checkpoint precedes settlement');
+    const saved=await finish(job,output);
+    check(saved.status==='done' && !!saved.report_id,'native finish_job wrote the report');
+    await c.query('update public.restaurant_insight_reports set created_at=$1 where id=$2',[date,saved.report_id]);
+    await c.query("update public.restaurant_insight_runs set started_at=now()-interval '2 hours' where id=$1",[runId]);
+    return {id:saved.report_id,runId,input,byKey,body:output.report_row.report,research,output};
+  }
+  async function finishedRun(user,input) {
+    return scalar(c,`insert into public.restaurant_insight_runs(user_id,input,status,progress_stage,started_at,finished_at)
+      values($1,$2,'done','done',now()-interval '2 hours',now()) returning id`,[user,input]);
+  }
+  async function seed(text,{user=owner,store=url,date='2026-11-20',source='insight_studio',parents=null,run=true}={}) {
+    const runId=run?await finishedRun(user,baseInput(store)):null;
+    return scalar(c,`insert into public.restaurant_insight_reports(user_id,store_name,store_url,selected_sites,agents,critique,report,source,created_at,source_report_ids,run_id)
+      values ($1,'Fixture',$2,'["fixture"]','[]','private-only',$3,$4,$5,$6,$7) returning id`,
+    [user,store,JSON.stringify({keyFindings:[],keyMessage:text}),source,date,parents,runId]);
+  }
+  const old=(await writer('old')).id, fresh=(await writer('new',{date:'2026-11-29'})).id, wrongOwner=(await writer('excluded-owner',{user:stranger})).id;
+  const wrongBranch=(await writer('excluded-branch',{store:'https://marugo-s.com/yotsuya/'})).id;
+  const privateRow=(await writer('excluded-read-only')).id, late=(await writer('excluded-future',{date:'2026-12-01T02:00:00Z'})).id;
+  const sameTime=(await writer('excluded-equal-time',{date:'2026-12-01'})).id;
+  const focus=(await writer('excluded-private-document',{doc:{referenceFiles:['private']}})).id;
+  for(const [id,actor] of [[old,owner],[fresh,owner],[wrongOwner,stranger],[wrongBranch,owner],[late,owner],[sameTime,owner],[focus,owner]]) check((await issue(id,actor)).questionEnabled,'fixture source explicitly opted-in');
+  const readOnly=await service(legacy,owner,privateRow,'create',crypto.randomBytes(32).toString('hex'));
+  check(typeof readOnly.token==='string' && await scalar(c,'select question_enabled from public.restaurant_insight_report_shares where report_id=$1',[privateRow])===false,'an existing read-only share is not a question opt-in');
+  const root=await seed('public merge',{source:'merged',date:'2026-12-01',parents:[old,wrongBranch,wrongOwner,fresh,privateRow,late,sameTime,focus]});
+  const {token}=await issue(root,owner); const {grant}=await service(open,token,pass); const q=crypto.randomUUID();
+  const history=(t,g,r=q)=>service(rpcName,t,g,r);
+  status(await history(token,grant),'denied');
+  check((await reserveOne(token,grant,q)).status==='ok','history requires a successful linked reservation');
+  status(await history(token,'b'.repeat(64)),'denied');
+  status(await history(token,grant,crypto.randomUUID()),'denied');
+  await session('service_role',async s=>{
+    await s.query('begin isolation level repeatable read');
+    try { status(await scalar(s,`select ${rpcName}($1,$2,$3)`,[token,grant,q]),'denied'); }
+    finally { await s.query('rollback'); }
+  });
+  const result=await history(token,grant);
+  check(result.status==='ok' && result.omitted===6 && result.sources.map(r=>JSON.parse(r.report).keyMessage).join(',')==='new,old','only approved direct, same-owner strictly older sources are returned in date order');
+  check(result.sources.every(row=>Object.keys(row).sort().join(',')==='createdAt,report'),'source DTO exposes no credentials/owners/IDs');
+  await service(legacy,owner,fresh,'revoke',null);
+  const revoked=await history(token,grant);
+  check(revoked.status==='ok' && revoked.omitted===7 && revoked.sources.length===1,'revoked source absent without revoking unrelated grant');
+  const nested=await seed('nested merge with hidden input',{source:'merged',date:'2026-11-30',parents:[privateRow,old]});
+  const tagged=(await writer('merge disguised as an original',{date:'2026-11-29',doc:{merge:{}}})).id;
+  for(const parent of [nested,tagged]) check((await issue(parent,owner)).questionEnabled,'nested merge fixture has its own opt-in');
+  await c.query('update public.restaurant_insight_reports set source_report_ids=$1 where id=$2',[[nested,tagged,privateRow],root]);
+  const standaloneShare=await issue(tagged,owner), standaloneOpen=await service(open,standaloneShare.token,pass), sid=crypto.randomUUID();
+  status(await history(standaloneShare.token,standaloneOpen.grant,sid),'denied');
+  check((await reserveOne(standaloneShare.token,standaloneOpen.grant,sid)).status==='ok','standalone has its own reservation');
+  const standaloneReceipt=await history(standaloneShare.token,standaloneOpen.grant,sid);
+  check(JSON.stringify(standaloneReceipt)===JSON.stringify({status:'standalone'}),'persisted standalone wins over generated merge metadata and returns no other data');
+  status(await history(standaloneShare.token,grant,sid),'denied');
+  status(await history(standaloneShare.token,standaloneOpen.grant,q),'denied');
+  status(await reserveOne(standaloneShare.token,standaloneOpen.grant,sid),'duplicate');
+  const nestedHistory=await history(token,grant);
+  check(nestedHistory.status==='ok' && nestedHistory.omitted===3 && nestedHistory.sources.length===0,'nested merges are never direct originals and lineage is not traversed');
+
+  const {id:original,runId,input,byKey,body,research,output}=await writer('producer original',{date:'2026-11-29',realFinalize:true});
+  const doc=JSON.parse(body);
+  const bindParent=async id=>{
+    check((await issue(id,owner)).questionEnabled,'fixture parent has its own active opt-in');
+    await c.query('update public.restaurant_insight_reports set source_report_ids=$1 where id=$2',[[id,privateRow],root]);
+  };
+  const assess=async(usable)=>{
+    const r=await history(token,grant);
+    return r.status==='ok' && r.omitted===(usable?1:2) && r.sources.length===(usable?1:0) &&
+      (!usable || r.sources[0].report===body);
+  };
+  const failures=[];
+  const confirm=async(label,usable=false)=>{if(!(await assess(usable))) failures.push(label); else checks++;};
+  const prior=await writer('private baseline',{references:privateRefs,socialText:'PRIVATE BASELINE NOTE '.repeat(80),
+    socialPlan:(scope,input)=>planSocialResearch(input,owner,scope,priorAt)});
+  for(const scope of scopes) {
+    const inherited=await writer('inherited privately informed notes',{socialPlan:(key,input)=>scope===key?planSocialResearch(input,owner,key,now,{
+      reportId:prior.id,runId:prior.runId,userId:owner,input:prior.input,startedAt:priorAt.toISOString(),runStatus:'done',
+      identityNotes:'PRIVATE IDENTITY',output:prior.research[key],
+    }):undefined});
+    check(inherited.research[scope].reuse.mode==='incremental' && inherited.research[scope].text.includes('PRIVATE BASELINE NOTE'),
+      `${scope}: real mergeDelta retains the privately prompted baseline`);
+    await bindParent(inherited.id);
+    await confirm(`${scope}: inherited privately informed notes despite empty current references`);
+  }
+  const retried=await writer('retained private checkpoint',{retryScope:'social_recent'});
+  check(retried.research.social_recent.reuse.mode==='full' && retried.research.social_recent.text.includes('PRIVATE CHECKPOINT NOTE'),
+    'full-mode retry still has prior-attempt content');
+  await bindParent(retried.id);
+  await confirm('full-mode research retry with prior checkpoint');
+  await bindParent(await seed('unknown legacy writer'));
+  await confirm('no durable jobs');
+  await bindParent(original);
+  const faultCases=[
+    ['clean producer default', input, true],
+    ['pre-reference writer shape', baseInput(), false],
+    ['actual private references', {...baseInput(),...privateRefs}, false],
+    ['prompt alone', {...baseInput(),referencePrompt:''}, false],
+    ['metadata alone', {...baseInput(),referenceFilesUsed:[]}, false],
+    ['private prompt with empty metadata', {...input,referencePrompt:privateRefs.referencePrompt}, false],
+    ['private metadata with empty prompt', {...input,referenceFilesUsed:privateRefs.referenceFilesUsed}, false],
+    ['malformed null prompt', {...input,referencePrompt:null}, false],
+    ['malformed string metadata', {...input,referenceFilesUsed:'[]'}, false],
+    ['unknown private key', {...baseInput(),teamMemo:'private'}, false],
+    ['unknown site key', {...baseInput(),selectedSites:[{...input.selectedSites[0],teamMemo:'private'}]}, false],
+    ['malformed site item', {...baseInput(),selectedSites:['tabelog']}, false],
+    ['missing producer fields', {}, false],
+    ['explicit research focus', {...baseInput(),researchFocus:'private'}, false],
+    ['legacy private marker', {...baseInput(),referenceFileIds:[]}, false],
+    ['different original run store', {...baseInput('https://marugo-s.com/yotsuya/'),...refs}, false],
+  ];
+  for(const [label,value,usable] of faultCases) {
+    await c.query('update public.restaurant_insight_runs set input=$1 where id=$2',[JSON.stringify(value),runId]);
+    await confirm(label,usable);
+  }
+  await c.query("update public.restaurant_insight_runs set input=$1,status='failed',error_message='reference query error' where id=$2",[JSON.stringify(input),runId]);
+  if(!(await assess(false))) failures.push('failed run'); else checks++;
+  await c.query("update public.restaurant_insight_runs set status='done' where id=$1",[runId]);
+  if(!(await assess(false))) failures.push('inconsistent done with retained error'); else checks++;
+  await c.query('update public.restaurant_insight_runs set error_message=null,user_id=$1 where id=$2',[stranger,runId]);
+  if(!(await assess(false))) failures.push('foreign run'); else checks++;
+  await c.query('update public.restaurant_insight_reports set run_id=null where id=$1',[original]);
+  if(!(await assess(false))) failures.push('missing trusted run'); else checks++;
+  await c.query("update public.restaurant_insight_runs set input=$1,user_id=$2 where id=$3",[JSON.stringify(input),owner,runId]);
+  await c.query('update public.restaurant_insight_reports set run_id=$1 where id=$2',[runId,original]);
+  const setJob=(key,value)=>c.query('update public.restaurant_insight_jobs set output=$1 where id=$2',[value,byKey[key]]);
+  for(const scope of scopes) {
+    const full=research[scope];
+    const request=await scalar(c,'select request_metadata from public.restaurant_insight_cost_events where id=$1',[full.costId]);
+    for(const [label,patchReuse] of [
+      ['missing reuse',()=>undefined], ['null reuse',()=>null], ['unknown reuse version',r=>({...r,version:2})],
+      ['string reuse version',r=>({...r,version:'1'})], ['unknown mode',r=>({...r,mode:'unknown'})],
+      ['full with baseline ID',r=>({...r,baseRunId:prior.runId})], ['full with null baseline key',r=>({...r,baselineAt:null})],
+      ['full with audit',r=>({...r,audit:{}})], ['full with retained sources',r=>({...r,retainedSources:1})],
+      ['unknown reuse key',r=>({...r,futureSource:true})], ['wrong source count',r=>({...r,addedSources:0})],
+      ['malformed versioned date',r=>({...r,updatedAt:'2026-99-99T99:99:99.000Z',fullResearchAt:'2026-99-99T99:99:99.000Z'})],
+    ]) {
+      const reuse=patchReuse(full.reuse);
+      await setJob(scope,JSON.stringify({...full,reuse}));
+      // Change both copies so a receipt mismatch is not the only reason for omission.
+      const edited=structuredClone(output);
+      edited.report_row.agents[2].researchUpdates[scopes.indexOf(scope)]=reuse;
+      await c.query('update public.restaurant_insight_reports set agents=$1 where id=$2',[JSON.stringify(edited.report_row.agents),original]);
+      await setJob('synthesis',JSON.stringify(edited));
+      if(reuse?.fullResearchAt) await c.query('update public.restaurant_insight_cost_events set request_metadata=$2 where id=$1',
+        [full.costId,{...request,full_research_at:reuse.fullResearchAt}]);
+      await confirm(`${scope}: ${label}`);
+    }
+    await c.query('update public.restaurant_insight_cost_events set request_metadata=$2 where id=$1',[full.costId,request]);
+    await setJob(scope,JSON.stringify(full));
+    await c.query('update public.restaurant_insight_reports set agents=$1 where id=$2',[JSON.stringify(output.report_row.agents),original]);
+    await setJob('synthesis',JSON.stringify(output));
+    for(const attempts of [0,2]) {
+      await c.query('update public.restaurant_insight_jobs set attempts=$1 where id=$2',[attempts,byKey[scope]]);
+      await confirm(`${scope}: attempt ${attempts} cannot prove first-attempt research even with full reuseInfo`);
+    }
+    await c.query('update public.restaurant_insight_jobs set attempts=1 where id=$1',[byKey[scope]]);
+  }
+  for(const [label,change] of [
+    ['no worker report receipt', o=>delete o.report_row],
+    ['regeneration ID',o=>o.regenerationId=crypto.randomUUID()],
+    ['regeneration feedback without ID',o=>o.regenerationFeedback='prior private feedback'],
+    ['retained continuation',o=>o.synthesisContinuation={version:1,text:'previous response'}],
+    ['unrelated top-level checkpoint text',o=>o.text='previous response'],
+    ['missing verifier receipt',o=>delete o.sourceRecovery],
+    ['unknown verifier field',o=>o.sourceRecovery.previousReceipt={private:true}],
+    ['unknown draft field',o=>o.synthesisDraft.retainedText='prior private draft'],
+    ['inconsistent verifier hash',o=>o.sourceRecovery.originalSha256='0'.repeat(64)],
+    ['inconsistent worker draft receipt',o=>o.synthesisDraft.costId=crypto.randomUUID()],
+    ['inconsistent synthesis social receipts',o=>o.report_row.agents[2].researchUpdates.reverse()],
+    ['malformed worker agent array',o=>o.report_row.agents[1]='not an agent'],
+    ['semantically equivalent report is not the writer bytes',o=>o.report_row.report=JSON.stringify(doc,null,1)],
+  ]) {
+    const edited=structuredClone(output); change(edited);
+    await c.query('update public.restaurant_insight_reports set agents=$1 where id=$2',[JSON.stringify(edited.report_row?.agents??output.report_row.agents),original]);
+    await setJob('synthesis',JSON.stringify(edited));
+    await confirm(label);
+  }
+  await c.query('update public.restaurant_insight_reports set agents=$1 where id=$2',[JSON.stringify(output.report_row.agents),original]);
+  await setJob('synthesis',JSON.stringify(output));
+  const historyCost=research.social_history.costId;
+  const cost=await scalar(c,'select request_metadata from public.restaurant_insight_cost_events where id=$1',[historyCost]);
+  for(const [label,metadata] of [
+    ['missing social request proof',{}], ['inconsistent social request mode',{...cost,research_mode:'incremental'}],
+    ['inconsistent social request baseline',{...cost,baseline_run_id:prior.runId}], ['fallback metering marker',{...cost,full_fallback_reason:'delta_quality_gate_failed'}],
+  ]) {
+    await c.query('update public.restaurant_insight_cost_events set request_metadata=$2 where id=$1',[historyCost,metadata]);
+    await confirm(label);
+  }
+  await c.query('update public.restaurant_insight_cost_events set request_metadata=$2 where id=$1',[historyCost,cost]);
+  await c.query('update public.restaurant_insight_cost_events set job_id=null where id=$1',[historyCost]);
+  await confirm('missing linked social request receipt');
+  await c.query('update public.restaurant_insight_cost_events set job_id=$2 where id=$1',[historyCost,byKey.social_history]);
+  const extra=crypto.randomUUID();
+  await receipt(owner,{id:byKey.social_recent,run_id:runId,attempts:1},extra,'social_recent','xAI',{research_mode:'incremental'});
+  await confirm('prior request receipt on the same attempt');
+  await c.query('delete from public.restaurant_insight_cost_events where id=$1',[extra]);
+  await c.query(`insert into public.restaurant_insight_synthesis_regenerations
+      (user_id,run_id,job_id,request_id,previous_revision,previous_output,previous_attempts,validation_feedback)
+      values($1,$2,$3,$4,'prior receipt','{}',1,'prior feedback')`,[owner,runId,byKey.synthesis,crypto.randomUUID()]);
+  await confirm('regeneration archive without a current output marker');
+  await c.query('delete from public.restaurant_insight_synthesis_regenerations where job_id=$1',[byKey.synthesis]);
+  await confirm('restored clean writer',true);
+  for(const [label,value] of [
+    ['unknown report private key',JSON.stringify({...doc,teamMemo:'private'})],
+    ['internal research coverage',JSON.stringify({...doc,researchCoverage:[{targetId:'mimiyori_internal'}]})],
+    ['malformed research coverage',JSON.stringify({...doc,researchCoverage:{targetId:'mimiyori_internal'}})],
+    ['malformed report','{"keyFindings":['],
+    ['opaque imported HTML','<!doctype html><main>PRIVATE HERMES</main>'],
+  ]) {
+    await c.query('update public.restaurant_insight_reports set report=$1 where id=$2',[value,original]);
+    // Keep both matching, so it is the content predicate that rejects the row.
+    await c.query("update public.restaurant_insight_jobs set output=jsonb_set(output,'{report_row,report}',to_jsonb($1::text)) where id=$2",[value,byKey.synthesis]);
+    if(!(await assess(false))) failures.push(label); else checks++;
+  }
+  await c.query("update public.restaurant_insight_jobs set output=jsonb_set(output,'{report_row,report}',to_jsonb($1::text)) where id=$2",[body,byKey.synthesis]);
+  await c.query("update public.restaurant_insight_reports set report=$1,source='gourmet_checker' where id=$2",[JSON.stringify(doc),original]);
+  if(!(await assess(false))) failures.push('import tag cannot prove writer provenance'); else checks++;
+  check(!failures.length,'run eligibility mismatch: '+failures.join(', '));
+
+  const wireIds=[], wireTexts=[];
+  for(let i=0;i<6;i++) {
+    const {id,body:report}=await writer(`公開資料${i}`,{date:`2026-11-${20+i}`,doc:{detailedReport:'"\\'.repeat(i===5?11750:11600)}});
+    check((Buffer.byteLength(report)>47000)===(i===5),'history fixture straddles the per-source raw cap');
+    check((await issue(id,owner)).questionEnabled,'wire fixture has an active opt-in');
+    wireIds.push(id); wireTexts.push(report);
+  }
+  await c.query('update public.restaurant_insight_reports set source_report_ids=$1 where id=$2',[wireIds,root]);
+  const wire=await session('service_role',s=>scalar(s,`select ${rpcName}($1,$2,$3)::text`,[token,grant,q]));
+  const dto=JSON.parse(wire), wireBytes=Buffer.byteLength(wire);
+  check(dto.status==='ok' && dto.omitted===2 && JSON.stringify(dto.sources.map(s=>s.report))===JSON.stringify(wireTexts.slice(1,5).reverse()),'history caps source size and count while keeping the newest qualifying reports');
+  check(wireBytes>320000 && wireBytes<384000,'PostgreSQL serialized history fits the escape-aware Edge cap');
+  console.log(`HISTORY: ${wireBytes} serialized JSON bytes for four escape-heavy sources (384000-byte Edge cap)`);
+  await c.query("update ris_share_gate.open_grants set expires_at=now()-interval '1 minute' where grant_digest=extensions.digest($1,'sha256')",[grant]);
+  status(await history(token,grant),'denied');
+  const {grant:valid}=await service(open,token,pass);
+  const anotherRequest=crypto.randomUUID();
+  check((await reserveOne(token,valid,anotherRequest)).status==='ok' && (await history(token,valid,anotherRequest)).status==='ok','fresh grant and reservation still resolve authorized sources');
+  await service(legacy,owner,root,'revoke',null);
+  status(await history(token,valid,anotherRequest),'denied');
 }
 async function ownerStatus(c) {
   const file=path.join(migrations,'20261201032000_restaurant_insight_owner_share_status.sql');
