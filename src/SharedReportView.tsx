@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
 import { IntegratedReport, SourceLinks } from "./ReportView";
+import { SharedAnswer } from "./SharedAnswer";
 
 export type SharedReport = {
   storeName: string;
@@ -200,7 +201,7 @@ function ReportVisit({ baseUrl, token }: { baseUrl: string; token: string }) {
     <div className="qa-heading"><div><span className="panel-kicker">REPORT FOLLOW-UP</span><h3 id="share-question-title">レポートに質問する</h3></div></div>
     <p>AIは公開されたレポート本文だけをもとに回答します。質問と回答はこのタブだけに表示されます。個人情報は入力しないでください。</p>
     <p>上限は1リンク10回／日、全体では対象店舗数×10回／日（日本時間）。質問を許可した有効なリンクがある店舗だけを数え、同じ店舗に複数のリンクがあっても1店舗とします。</p>
-    <div className="conversation" aria-live="polite">{answers.map((item, i) => <div key={i} className="qa-pair"><div className="question-bubble">{item.question}</div><div className="answer-bubble">{item.answer}</div></div>)}</div>
+    <div className="conversation" aria-live="polite">{answers.map((item, i) => <div key={i} className="qa-pair"><div className="question-bubble">{item.question}</div><div className="answer-bubble"><SharedAnswer text={item.answer} question={item.question}/></div></div>)}</div>
     <div className="share-question-limit" id="share-question-limit" aria-live="polite" aria-atomic="true">
       <strong>{typeof remaining === 'number' ? `今日はあと${remaining}回` : remaining === 'unknown' ? '残り回数を確認できません' : '残り回数を確認中…'}</strong>
       <span>このリンクからの質問は1日10回までです（日本時間）。</span>

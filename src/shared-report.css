@@ -20,7 +20,27 @@
 .share-opener button { color: #fff; background: #344a3b; }
 .share-followup { margin-top: 20px; }
 .share-followup > p { color: #52644f; font-size: 13px; line-height: 1.7; }
-.share-followup .answer-bubble, .share-followup .question-bubble { white-space: pre-wrap; overflow-wrap: anywhere; }
+.share-followup .question-bubble { white-space: pre-wrap; overflow-wrap: anywhere; }
+.share-followup .answer-bubble { min-width: 0; max-width: 100%; }
+.shared-answer { font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
+.shared-answer > :first-child { margin-top: 0; }
+.shared-answer > :last-child { margin-bottom: 0; }
+.shared-answer p { margin: 0 0 0.75em; white-space: pre-line; }
+.shared-answer :is(h1,h2,h3,h4,h5,h6) { margin: 1.15em 0 0.4em; font-size: 1em; line-height: 1.5; }
+.shared-answer :is(ul,ol) { margin: 0.4em 0 0.8em; padding-inline-start: 1.45em; }
+.shared-answer li + li { margin-top: 0.25em; }
+.shared-answer pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.shared-answer table { width: 100%; table-layout: fixed; border-collapse: collapse; margin: 0.7em 0 1em; }
+.shared-answer :is(th,td) { padding: 0.55em 0.62em; border-bottom: 1px solid #dce2d9; vertical-align: top; white-space: normal; }
+.shared-answer th { text-align: start; background: #edf2ed; color: #293d30; font-weight: 700; }
+.shared-answer :is(th,td):first-child:nth-last-child(2) { width: 31%; font-weight: 700; }
+.shared-answer .answer-quantity { white-space: nowrap; }
+.shared-answer .answer-note { padding: 0.62em 0.75em; background: #eef1eb; border-radius: 5px; color: #455742; }
+@media (max-width: 520px) {
+  .shared-answer { font-size: 13px; }
+  .shared-answer :is(th,td) { padding-inline: 0.45em; }
+  .shared-answer :is(th,td):first-child:nth-last-child(2) { width: 33%; }
+}
 .share-followup > .share-question-limit { margin: 12px 0 4px; font-size: 15px; color: #344a3b; }
 .share-question-limit strong { display: block; font-size: 1.25rem; font-variant-numeric: tabular-nums; }
 .share-question-limit span { display: block; font-size: 0.8125rem; }
