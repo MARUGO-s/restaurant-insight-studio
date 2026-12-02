@@ -20,6 +20,8 @@ const answer=`**2026年11月30日時点の掲載内容**です。
 
 ※ **実際の営業と現在の掲載は未確認**です。該当する元資料との照合はできていません。`;
 const native='| 項目 | 内容 |\n|---|---|\n| A | **重点** |\n\n※ 観測日不明';
+const overflowTable='| 項目 | 内容 |\n|---|---|\n| 席数 | 26席（推定） | ※2026年11月30日以降は未確認 |';
+const dated='2024. 初回掲載を確認。\n2026. 店舗公式で差分を確認。';
 const plain='要点だけをお伝えします。\n\n**確認箇所**\n- この資料では未確認です。';
 const inert='不明。<script>window.__changed=true</script>\n\n![試験画像](https://blocked.invalid/pixel)\n\n[試験リンク](https://blocked.invalid/trap)\n\n- **注意**：不足\n  - 補足は未確認\n- **例外**：照合できない';
 async function main(){fs.mkdirSync(dir,{recursive:true});const p=process.env.CHROME_PATH||await require('@sparticuz/chromium').executablePath(); const browser=await chromium.launch({executablePath:p,args:['--no-sandbox','--disable-dev-shm-usage'],headless:true});
@@ -34,7 +36,7 @@ if(action!=='open')assert.equal(req.headers()['x-report-view-grant'],grant);
 if(action==='open'){assert.deepEqual(body,{action:'open',password:'fixture only'});return route.fulfill({json:{grant}})}
 if(action==='GET')return route.fulfill({json:{storeName:'表示サンプル店舗｜統合版',createdAt:'2026-12-01T00:00:00Z',report:JSON.stringify({keyMessage:'質問欄の表示検証用のサンプルです。',keyFindings:[]}),reportSources:[],questionEnabled:true}});
 if(action==='quota'){assert.deepEqual(body,{action:'quota'});return route.fulfill({json:{remaining:Math.max(0,10-qnum)}})}
-if(action==='question'){questions.push(body);const idx=qnum++;return route.fulfill({json:{answer:[answer,native,plain,inert][idx]}})}
+if(action==='question'){questions.push(body);const idx=qnum++;return route.fulfill({json:{answer:[answer,native,plain,inert,overflowTable,dated][idx]}})}
 }
 if(u.hostname==='fonts.googleapis.com'&&req.method()==='GET')return route.fulfill({body:'@font-face{font-family:Noto Sans JP;src:url(https://fonts.gstatic.com/fixture-noto.ttf) format("truetype");font-weight:100 900;font-display:block}',contentType:'text/css'});
 if(u.href==='https://fonts.gstatic.com/fixture-noto.ttf'&&req.method()==='GET')return route.fulfill({path:process.env.RIS_FONT,contentType:'font/ttf'});
@@ -54,6 +56,10 @@ assert.equal(await qa.locator('.answer-bubble').evaluate(e=>e.scrollWidth>e.clie
 await ask('表を確認');await qa.locator('.answer-bubble').nth(1).getByRole('table').waitFor();await page.getByText('今日はあと8回',{exact:true}).waitFor();
 await ask('短い回答を確認');const third=qa.locator('.answer-bubble').nth(2);await third.getByText('確認箇所',{exact:true}).waitFor();assert.equal(await third.getByRole('table').count(),0);await page.getByText('今日はあと7回',{exact:true}).waitFor();
 await ask('注意点を比較');const fourth=qa.locator('.answer-bubble').nth(3);await fourth.getByText('補足は未確認',{exact:true}).waitFor();assert.equal(await fourth.getByRole('table').count(),0);assert.equal(await fourth.locator('script,img,iframe,a').count(),0);assert.equal(await page.evaluate(()=>typeof window.__changed),'undefined');
-assert.deepEqual(questions.map(q=>[q.action,q.question,Object.keys(q).sort()]),[question,'表を確認','短い回答を確認','注意点を比較'].map(x=>['question',x,['action','question','requestId']]));assert.ok(questions.every(q=>/^[a-f0-9-]{36}$/.test(q.requestId)));assert.equal(new Set(questions.map(q=>q.requestId)).size,4);assert.equal(traffic.filter(x=>x==='open').length,1);
+await page.getByText('今日はあと6回',{exact:true}).waitFor();
+await ask('席数の相違');const fifth=qa.locator('.answer-bubble').nth(4);await fifth.getByText(/26席（推定）/).waitFor();assert.equal(await fifth.getByRole('table').count(),0);assert.ok((await fifth.innerText()).includes('※2026年11月30日以降は未確認'));
+await page.getByText('今日はあと5回',{exact:true}).waitFor();
+await ask('掲載年は？');const sixth=qa.locator('.answer-bubble').nth(5);await sixth.getByText(/2026/).waitFor();assert.equal(await sixth.getByRole('list').count(),0);assert.ok((await sixth.innerText()).includes('2024.')&&(await sixth.innerText()).includes('2026.'));
+assert.deepEqual(questions.map(q=>[q.action,q.question,Object.keys(q).sort()]),[question,'表を確認','短い回答を確認','注意点を比較','席数の相違','掲載年は？'].map(x=>['question',x,['action','question','requestId']]));assert.ok(questions.every(q=>/^[a-f0-9-]{36}$/.test(q.requestId)));assert.equal(new Set(questions.map(q=>q.requestId)).size,6);assert.equal(traffic.filter(x=>x==='open').length,1);
 assert.deepEqual(unexpected,[]);assert.deepEqual(errors,[]); console.log('PASS shared '+width+': comparison, native table, ordinary paragraphs and notes; inert HTML, unchanged submit contract, no external request');await ctx.close();}}finally{await browser.close();}}
 main().catch(e=>{console.error(e);process.exitCode=1});

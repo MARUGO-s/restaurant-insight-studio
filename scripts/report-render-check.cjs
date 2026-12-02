@@ -288,6 +288,12 @@ const answerOrdinary=render(SharedAnswer,{question:'理由を教えて',text:'- 
 assert(!answerOrdinary.includes('<table>')&&answerOrdinary.includes('<ul>'));
 const answerUnsafe=render(SharedAnswer,{question:'差異は？',text:'[出典](https://example.invalid/item)\n\n![掲載写真](https://example.invalid/pixel)\n\n<script>sample</script>'});
 assert(!/<(?:a\s|img\b|script\b)/.test(answerUnsafe) && answerUnsafe.includes('出典') && answerUnsafe.includes('掲載写真'));
+const overflowTable=render(SharedAnswer,{question:'比較して',text:'| 項目 | 内容 |\n|---|---|\n| 席数 | 26席（推定） | ※2026年11月30日以降は未確認 |\n\n※ 掲載と実営業は別です。'});
+assert(overflowTable.includes('26席（推定）')&&overflowTable.includes('※2026年11月30日以降は未確認'),'extra GFM cell must retain its literal qualification');
+const literalYears=render(SharedAnswer,{question:'過去を教えて',text:'2024. 初回掲載を確認。\n2026. 店舗公式で差分を確認。'});
+assert(literalYears.includes('2024.')&&literalYears.includes('2026.')&&!literalYears.includes('<ol'),'literal years must not be renumbered');
+const legitimateNumbering=render(SharedAnswer,{question:'手順は？',text:'1. 公式サイト\n2. 予約サイト'});
+assert(legitimateNumbering.includes('<ol>')&&legitimateNumbering.includes('予約サイト'));
 sharedModule.require=id=>id==='./ReportView'?moduleObject.exports:id==='./SharedAnswer'?answerModule.exports:req(id);
 sharedModule._compile(ts.transpileModule(fs.readFileSync(root+'/src/SharedReportView.tsx','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022}}).outputText,sharedModule.filename);
 const {SharedReportDocument,SharedReportPage,shareTokenFromFragment}=sharedModule.exports;

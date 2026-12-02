@@ -14,6 +14,25 @@ function comparisonRow(item: ListItem): { label: string; row: TableRow } | null 
   return { label: heading, row: { type: "tableRow", children: [{ type: "tableCell", children: label.children }, { type: "tableCell", children: description }] } };
 }
 
+// GFM discards overflow cells and HTML auto-numbers lists. If those rules
+// would change the answer's facts, preserve the entire original as inert text.
+function preserveLiteralAnswer() {
+  return (root: Root, file: { toString(): string }) => {
+    const source = file.toString();
+    type Node = Root | Root["children"][number] | TableRow | TableCell | ListItem;
+    function losesText(node: Node): boolean {
+      if (node.type === "table" && node.children.some(row => row.children.length > (node.children[0]?.children.length ?? 0))) return true;
+      if (node.type === "list" && node.ordered && node.children.some((item, index) => {
+        const at = item.position?.start.offset;
+        const marker = at == null ? null : /^(\d{1,9})[.)]/.exec(source.slice(at, at + 10))?.[1];
+        return !marker || marker.length >= 4 || marker !== String((node.start ?? 1) + index);
+      })) return true;
+      return "children" in node && node.children.some(losesText);
+    }
+    if (losesText(root)) root.children = [{ type: "paragraph", children: [{ type: "text", value: source }] }];
+  };
+}
+
 // CommonMark can leave balanced bold markers as text when punctuation such
 // as 〜 touches Japanese words. Recover only simple, unescaped inline spans.
 function japaneseBold() {
@@ -78,6 +97,6 @@ const components: Components = {
 
 export function SharedAnswer({ text, question }: { text: string; question: string }) {
   return <div className="shared-answer" dir="auto">
-    <Markdown remarkPlugins={[remarkGfm, japaneseBold, comparisonTable(question)]} components={components}>{text}</Markdown>
+    <Markdown remarkPlugins={[remarkGfm, preserveLiteralAnswer, japaneseBold, comparisonTable(question)]} components={components}>{text}</Markdown>
   </div>;
 }
