@@ -1,0 +1,33 @@
+.owner-lineage { min-width: 0; padding: clamp(16px, 3vw, 28px); overflow-wrap: anywhere; color: var(--ink); }
+.lineage-toggle { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.lineage-toggle h3, .lineage-detail h4 { margin: 0; font-size: 17px; }
+.lineage-toggle p, .lineage-note, .lineage-overlaps p, .lineage-detail small { margin: 4px 0 0; font-size: 12px; line-height: 1.65; color: #586456; }
+.lineage-view { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 16px; }
+.lineage-warning { padding: 10px 12px; background: #fbf6e9; border: 1px solid #e6d9b7; border-radius: 7px; color: #67542c; line-height: 1.65; }
+.lineage-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); gap: 8px; margin: 0; }
+.lineage-counts > div { padding: 10px; background: var(--green-soft); border-radius: 6px; }
+.lineage-counts dt { color: #465748; font-size: 12px; }
+.lineage-counts dd { margin: 4px 0 0; color: var(--green); font-size: 20px; font-weight: 700; }
+.lineage-index { margin: 12px 0; }
+.lineage-index summary { padding: 10px 0; color: var(--green); cursor: pointer; font-weight: 600; }
+.lineage-index p, .lineage-combinations > li > span { font-size: 12px; color: #586456; }
+.lineage-combinations { list-style: none; padding: 0; display: grid; gap: 12px; }
+.lineage-combinations > li { min-width: 0; padding: 12px; border-left: 3px solid #c3cfbf; background: #f6f8f4; }
+.lineage-combinations > li > b, .lineage-combinations > li > span { display: block; margin: 4px 0; }
+.lineage-combinations > li > .lineage-record { margin: 6px 0 10px; }
+.lineage-detail h5, .lineage-overlaps h5 { font-size: 13px; font-weight: 700; }
+.lineage-detail { min-width: 0; padding: 14px; border: 1px solid #dce4d8; border-radius: 8px; }
+.lineage-detail header { border-left: 3px solid #869c80; padding-left: 10px; }
+.lineage-detail h4 { margin: 4px 0; }
+.lineage-detail h4:focus-visible { outline: 2px solid #526e4e; outline-offset: 2px; }
+.lineage-detail h5, .lineage-overlaps h5 { margin: 14px 0 6px; }
+.lineage-records { display: grid; gap: 6px; margin: 6px 0; padding-left: 22px; }
+ul.lineage-records { padding-left: 0; list-style: none; }
+.lineage-records li { min-width: 0; }
+.lineage-record { position: relative; display: grid; gap: 3px; width: 100%; text-align: left; padding: 8px 30px 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: #fafbf9; color: inherit; overflow-wrap: anywhere; }
+.lineage-record:is(:hover, :focus-visible) { background: var(--green-soft); border-color: #a5b79e; }
+.lineage-row-kind, .lineage-record small { color: #54634f; font-size: 12px; }
+.lineage-record small { margin: 0; }
+.lineage-arrow { position: absolute; inset-inline-end: 10px; top: 50%; transform: translateY(-50%); font-size: 20px; color: var(--green); }
+.lineage-missing { display: block; padding: 8px 10px; color: #705f3e; background: #fbf8f0; border-radius: 6px; }
+@media print { .owner-lineage { display: none !important; } }
