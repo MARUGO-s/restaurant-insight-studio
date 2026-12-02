@@ -13,6 +13,7 @@ import { MergeDialog } from "./MergeDialog";
 import { clearRememberedLogin, loadRememberedLogin, offerBrowserPasswordSave, rememberedLoginMatches, saveRememberedLogin } from "./lib/remembered-login";
 import { invoke } from "./lib/api";
 import { IntegratedReport, TextPanel, SourceLinks, SpecialistResearch } from "./ReportView";
+import { OwnerReportLineage } from "./OwnerReportLineage";
 import { ReportShareControls } from "./ReportShareControls";
 import { TrashPage, TrashIcon, DeleteReportDialog, reportDate } from "./ReportTrash";
 import { FileIcon, ReferenceFilesPage } from "./ReferenceFilesPage";
@@ -856,6 +857,8 @@ export default function App() {
             <ResearchFocusNote text={selected.researchFocus}/>
             {selected.agents.some((agent) => agent.status !== "done") && <div className="coverage-notice"><b>取得範囲が限られた調査があります</b><p>{selected.agents.filter((agent) => agent.status !== "done").map((agent) => agentTitle(agent.id)).join("・")}の専門調査は一部取得または取得失敗となりました。詳細な取得状況は「専門AIの調査」に表示します。このレポートの判断は、確認できた情報の範囲に限られます。</p></div>}
             <nav className="tabs">{([["report","統合レポート"],["agents","専門AIの調査"],["critique","反証・確認事項"]] as [Tab,string][]).map(([id,label]) => <button key={id} onClick={() => setTab(id)} className={tab === id ? "current" : ""}>{label}</button>)}</nav>
+            {tab === "report" && !signingOut && isMergedReport(selected) && !isSharedReport(selected) &&
+              <OwnerReportLineage key={JSON.stringify([session.user.id, epoch, selected.id, selected.storeName, selected.storeUrl])} session={session} reportId={selected.id} />}
             {tab === "report" && <article className="panel report-panel"><IntegratedReport text={selected.report}/><details className="sources-block"><summary>統合レポートの参照URLを見る</summary><p className="muted small">各主張の根拠と確認範囲は本文に記載しています。URLがあるだけで、ページ全文の取得や事実の正しさを保証するものではありません。</p><SourceLinks sources={selected.reportSources}/></details></article>}
             {tab === "agents" && <div className="agent-stack">{selected.agents.map((agent) => <article className="panel agent-panel" key={agent.id}><header><div className={`role-icon ${agent.id === "market" ? "market" : agent.id === "gourmet" ? "gourmet" : "social"}`}>{agent.id.startsWith("social") ? "X" : agent.id[0].toUpperCase()}</div><div><b>{agentTitle(agent.id)}</b><small>{agent.provider}</small></div><span className={`agent-state ${agent.status}`}>{agent.status === "done" ? "応答取得済み" : agent.status === "partial" ? "一部取得" : "取得失敗"}</span></header><DirectPageStatus pages={agent.directPages}/><SpecialistResearch text={agent.text} agentId={agent.id} reportText={selected.report} error={agent.error}/><details className="sources-block"><summary>担当AIが検索・参照したURL</summary><p className="muted small">検索候補や閲覧できなかったページも含まれます。採用した根拠は調査本文を確認してください。</p><SourceLinks sources={agent.sources}/></details></article>)}</div>}
             {tab === "critique" && <article className="panel report-panel"><div className="panel-kicker">FACT CHECK</div><h3>統合担当による反証・根拠の照合</h3><p className="muted small">専門AIの調査を照合し、採用・修正・保留した判断と理由を示します。同じ資料の転載や同じモデルによる再確認は、独立した証拠として数えません。</p><TextPanel text={selected.critique}/><div className="sources-block"><b>検証時の参照URL</b><SourceLinks sources={selected.critiqueSources}/></div></article>}

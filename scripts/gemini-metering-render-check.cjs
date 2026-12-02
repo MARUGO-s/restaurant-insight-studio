@@ -22,6 +22,7 @@ const browserModules = {
     storeIdentityKey: () => "store",
   },
   "./ReportView": {},
+  "./OwnerReportLineage": { OwnerReportLineage: noNetwork }, // A cost-page render must not open the owner report or query its sources.
   "./ReportShareControls": {},
   "./ReportTrash": {},
   // Keep the expected yen amounts independent of the latest published exchange rate.
