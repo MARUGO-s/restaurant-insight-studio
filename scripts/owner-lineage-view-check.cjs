@@ -20,11 +20,11 @@ const shared = makeReport(4, '共同閲覧の統合版', 'merged', true);
 const sibling = makeReport(5, current.storeName, 'merged');
 const reports = [ordinary, current, second, shared, sibling];
 const userId = id(100);
-function sessionFor(uid, visit = 1) {
+function sessionFor(uid, visit = 1, generation = 0) {
   const user = { id: uid, email: `sample-${uid.slice(-3)}@example.invalid`, aud: 'authenticated', role: 'authenticated', app_metadata: {}, user_metadata: {} };
-  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const exp = Math.floor(Date.now() / 1000) + 3600 + generation;
   const jwt = [{ alg: 'HS256', typ: 'JWT' }, { sub: uid, exp, role: 'authenticated', session_id: id(200 + visit) }, 'fixture'].map(v => Buffer.from(JSON.stringify(v)).toString('base64url')).join('.');
-  return { user, expires_at: exp, expires_in: 3600, token_type: 'bearer', refresh_token: `fixture-${visit}`, access_token: jwt };
+  return { user, expires_at: exp, expires_in: 3600, token_type: 'bearer', refresh_token: generation ? `fixture-${visit}-${generation}` : `fixture-${visit}`, access_token: jwt };
 }
 const sessions = [sessionFor(userId), sessionFor(id(101), 2), sessionFor(userId, 3)];
 const node = (n, kind, title, createdAt = null, extra = {}) => ({ id: id(n), kind, title, createdAt, issue: null, revision: null, ...extra });
@@ -49,7 +49,7 @@ async function assets() {
     define: { 'process.env.NODE_ENV': '"production"', 'import.meta.env': JSON.stringify({ BASE_URL: base, VITE_SUPABASE_URL: api, VITE_SUPABASE_PUBLISHABLE_KEY: 'synthetic-only' }) } });
   return new Map(out.outputFiles.map(file => [path.basename(file.path), file.text]));
 }
-async function fixture(browser, bundle, { width = 1280, session = sessions[0], ownerReports = reports, accounts = sessions } = {}) {
+async function fixture(browser, bundle, { width = 1280, session = sessions[0], ownerReports = reports, accounts = sessions, refreshes = new Map() } = {}) {
   const context = await browser.newContext({ viewport: { width, height: 844 }, timezoneId: 'America/Los_Angeles', isMobile: width === 390, hasTouch: width === 390, serviceWorkers: 'block', offline: true });
   const errors = [], calls = [], state = { reply: () => ({ json: graph }) };
   if (session) await context.addInitScript(({ session, origin }) => {
@@ -62,6 +62,12 @@ async function fixture(browser, bundle, { width = 1280, session = sessions[0], o
       if (u.origin === origin && ['studio.css', 'studio.js'].includes(u.pathname.slice(base.length)) && u.pathname.startsWith(base)) return route.fulfill({ contentType: u.pathname.endsWith('.css') ? 'text/css' : 'application/javascript', body: bundle.get(u.pathname.slice(base.length)) });
       if (u.origin === 'https://fonts.googleapis.com' && u.pathname === '/css2') return route.fulfill({ contentType: 'text/css', body: '' });
       assert.equal(u.origin, api, '許可していない通信');
+      if (u.pathname === '/auth/v1/token' && u.searchParams.get('grant_type') === 'refresh_token') {
+        assert.equal(req.method(), 'POST');
+        const refreshed = refreshes.get(req.postDataJSON().refresh_token);
+        assert.ok(refreshed, '架空の更新トークンのみ');
+        return route.fulfill({ json: refreshed });
+      }
       const auth = accounts.find(s => req.headers().authorization === 'Bearer ' + s.access_token);
       assert.ok(auth, '架空の所有者セッションのみ');
       if (u.pathname === '/auth/v1/user' && req.method() === 'GET') return route.fulfill({ json: auth.user });
@@ -190,6 +196,74 @@ async function partialCheck(browser, bundle) {
   await openButton(p).click(); await panel.getByRole('alert').waitFor(); assert.equal(await panel.locator('dl').count(), 0);
   assert.equal(f.calls.length, 4, '失敗・欠測でも自動の再試行や補完はしない'); await f.end();
 }
+async function sessionRefreshCheck(browser, bundle) {
+  const initial = sessions[0], refreshed = sessionFor(userId, 1, 1), refreshedAgain = sessionFor(userId, 1, 2);
+  const f = await fixture(browser, bundle, { accounts: [...sessions, refreshed, refreshedAgain], refreshes: new Map([
+    [initial.refresh_token, refreshed], [refreshed.refresh_token, refreshedAgain],
+  ]) });
+  try {
+    const p = f.page, panel = panelOf(p);
+    const refresh = () => p.evaluate(async () => {
+      const events = [];
+      const listener = window.fixtureAuth.onAuthStateChange(event => events.push(event));
+      try {
+        const { error } = await window.fixtureAuth.refreshSession();
+        if (error) throw error;
+        return events;
+      } finally { listener.data.subscription.unsubscribe(); }
+    });
+    await selectReport(p, current);
+    const historyStarted = deferred(), historyFinish = deferred();
+    f.state.reply = async () => { historyStarted.resolve(); await historyFinish.promise; return { json: graph }; };
+    await openButton(p).click(); await historyStarted.promise;
+    assert.ok((await refresh()).includes('TOKEN_REFRESHED'));
+    await settle(p);
+    assert.equal(await closeButton(p).count(), 1, '同じログインのトークン更新で履歴読込を中断しない');
+    historyFinish.resolve();
+    await panel.getByRole('heading', { name: records.root.title }).waitFor();
+    const documentStarted = deferred(), documentFinish = deferred();
+    let documentCalls = 0;
+    f.state.documentReply = async ({ p_source_id, p_kind }) => {
+      documentCalls++; documentStarted.resolve(); await documentFinish.promise;
+      return { id: p_source_id, kind: p_kind, body: '## テスト原本\nトークン更新をまたいだ読込', sources: [] };
+    };
+    await panel.getByRole('list', { name: '直接の統合元' }).getByRole('button', { name: /原本を読む/ }).first().click();
+    await documentStarted.promise;
+    assert.ok((await refresh()).includes('TOKEN_REFRESHED'));
+    await settle(p); assert.equal(await closeButton(p).count(), 1);
+    documentFinish.resolve();
+    const reader = panel.getByRole('region', { name: '保存された原本' });
+    await reader.getByText('トークン更新をまたいだ読込', { exact: true }).waitFor();
+    assert.equal(documentCalls, 1, '更新後に原本の二重取得をしない');
+    assert.deepEqual(f.calls, [[userId, current.id]], '更新後に履歴の二重取得をしない');
+    // Deliver two messages through the SDK's actual channel listener in the
+    // same browser task, so React can batch away the intermediate login render.
+    const events = await p.evaluate(async ({ temporary, final }) => {
+      const client = window.fixtureAuth, events = [];
+      const channel = client.broadcastChannel;
+      if (!(channel instanceof BroadcastChannel)) throw new Error('SDK auth channel missing');
+      const receipt = new Promise(resolve => {
+        const { data: { subscription } } = client.onAuthStateChange(event => {
+          if (event === 'INITIAL_SESSION') return;
+          events.push(event);
+          if (events.length === 2) { subscription.unsubscribe(); resolve(events); }
+        });
+      });
+      channel.dispatchEvent(new MessageEvent('message', { data: { event: 'SIGNED_IN', session: temporary } }));
+      channel.dispatchEvent(new MessageEvent('message', { data: { event: 'TOKEN_REFRESHED', session: final } }));
+      return receipt;
+    }, { temporary: sessions[2], final: refreshedAgain });
+    assert.deepEqual(events, ['SIGNED_IN', 'TOKEN_REFRESHED']);
+    await settle(p);
+    assert.equal(await reader.count(), 0, '同一タスクの A→B→A でも古い原本は閉じる');
+    assert.equal(await openButton(p).count(), 1, '最終ログインに戻っても明示的な再オープンが必要');
+    assert.equal(documentCalls, 1);
+    assert.deepEqual(f.calls, [[userId, current.id]]);
+    await openButton(p).click(); await panel.getByRole('heading', { name: records.root.title }).waitFor();
+    assert.equal(f.calls.length, 2, '現在のログインで明示操作すれば再取得できる');
+    await changeSession(p, sessions[2]); await openButton(p).waitFor(); assert.equal(await panel.locator('dl').count(), 0, '描画を挟む同一ユーザーの別ログインも閉じる');
+  } finally { await f.end(); }
+}
 async function scopeCheck(browser, bundle) {
   const guest = await fixture(browser, bundle, { session: null });
   await guest.page.getByRole('heading', { name: 'ログイン' }).waitFor(); assert.equal(await openButton(guest.page).count(), 0);
@@ -312,6 +386,8 @@ if(require.main===module) (async () => {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_PATH, args: ['--disable-background-networking', '--no-sandbox'] });
   try {
     if (process.argv.includes('--pg-demo-stdin')) { await sqlReceiptCheck(browser, bundle); return; }
+    if (!process.argv.includes('--anchors-only')) { await sessionRefreshCheck(browser, bundle); console.log('PASS トークン更新をまたいで履歴と原本を維持し、同一ユーザーの別ログインで破棄'); }
+    if (process.argv.includes('--refresh-only')) return;
     for (const width of [390, 1280]) { await documentAnchorCheck(browser, bundle, width); console.log(`PASS ${width}px: 統合版と原本の目次・参照リンクがそれぞれの本文だけに移動`); }
     if (process.argv.includes('--anchors-only')) return;
     for (const width of [390, 1280]) { await ownerCheck(browser, bundle, width); console.log(`PASS ${width}px: 所有者限定・明示取得、統合内訳、重複、日付、双方向の移動、横はみ出し・印刷`); }

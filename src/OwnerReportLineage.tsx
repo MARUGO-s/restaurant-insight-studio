@@ -1,6 +1,5 @@
-import { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import type { Session } from "@supabase/supabase-js";
 import { supabase } from "./lib/supabase";
 import { OwnerSourceDocument } from "./OwnerSourceDocument";
 import "./owner-report-lineage.css";
@@ -169,22 +168,33 @@ function LineageRead({ reportId, ownerId }: { reportId: string; ownerId: string 
   return history ? <LineageView history={history} reportId={reportId} ownerId={ownerId} /> : <p role="status">統合履歴を読み込んでいます…</p>;
 }
 
-export function OwnerReportLineage({ session, reportId }: { session: Session; reportId: string }) {
+export function lineageSessionId(accessToken: string, userId: string): string | null {
+  // This claim only determines whether to keep a view mounted. Every RPC still
+  // verifies the current token and owner server-side. Unknown tokens fail closed.
+  try {
+    const parts = accessToken.split(".");
+    const payload = parts[1];
+    if (parts.length !== 3 || !payload || payload.length > 16384) return null;
+    const claims: unknown = JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
+    if (!object(claims) || claims.sub !== userId || typeof claims.session_id !== "string" ||
+        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(claims.session_id)) return null;
+    return claims.session_id;
+  } catch { return null; }
+}
+
+export function OwnerReportLineage({ ownerId, reportId }: { ownerId: string; reportId: string }) {
   const contentId = useId();
-  // セッションの参照が替われば描画時点で閉じる。資格情報を状態や DOM のキーに複製しない。
-  const visit = useMemo(() => Symbol(), [session, reportId]);
-  const [openedFor, setOpenedFor] = useState<symbol | null>(null);
-  const open = openedFor === visit;
+  const [open, setOpen] = useState(false);
   useLayoutEffect(() => {
     if (!open) return;
-    const hide = () => flushSync(() => setOpenedFor(null));
+    const hide = () => flushSync(() => setOpen(false));
     window.addEventListener("pagehide", hide);
     return () => window.removeEventListener("pagehide", hide);
   }, [open]);
   return <section className="panel owner-lineage" aria-label="統合履歴">
     <header className="lineage-toggle"><div><h3>統合履歴</h3><p>どのレポートを使って統合したか、保存記録をたどれます。</p></div>
-      <button type="button" className="secondary-button" aria-controls={contentId} aria-expanded={open} onClick={() => setOpenedFor(open ? null : visit)}>{open ? "統合履歴を閉じる" : "統合履歴を見る"}</button>
+      <button type="button" className="secondary-button" aria-controls={contentId} aria-expanded={open} onClick={() => setOpen(value => !value)}>{open ? "統合履歴を閉じる" : "統合履歴を見る"}</button>
     </header>
-    <div id={contentId}>{open && <LineageRead reportId={reportId} ownerId={session.user.id} />}</div>
+    <div id={contentId}>{open && <LineageRead reportId={reportId} ownerId={ownerId} />}</div>
   </section>;
 }
