@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
 import { IntegratedReport, SourceLinks } from "./ReportView";
 import { SharedAnswer } from "./SharedAnswer";
 
@@ -65,13 +65,13 @@ export function SharedReportDocument({ data, children }: { data: SharedReport; c
       <h1>{data.storeName}</h1>
       <time dateTime={data.createdAt}>{date.format(new Date(data.createdAt))} 作成</time>
     </header>
-    <article className="panel report-panel">
+    {children}
+    <article id="report-content" className="panel report-panel">
       <IntegratedReport text={data.report}/>
       {!!data.reportSources.length && <details className="sources-block">
         <summary>レポートの参照URLを見る</summary><SourceLinks sources={data.reportSources}/>
       </details>}
     </article>
-    {children}
   </main>;
 }
 
@@ -92,11 +92,15 @@ function ReportVisit({ baseUrl, token }: { baseUrl: string; token: string }) {
   const [remaining, setRemaining] = useState<number | 'unknown' | null>(null);
   const [refreshKey, refreshQuota] = useState(0);
   const [answers, setAnswers] = useState<{ question: string; answer: string }[]>([]);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [resetNotice, setResetNotice] = useState('');
+  const questionInput = useRef<HTMLInputElement>(null);
+  const resetButton = useRef<HTMLButtonElement>(null);
   const password = useRef<HTMLInputElement>(null);
   const active = useRef<AbortController | null>(null);
   const lock = useCallback((message: string) => {
     active.current?.abort(); active.current = null;
-    setBusy(false); setRemaining(null); setAccess(null); setQuestion(''); setAnswers([]); setError(message);
+    setBusy(false); setRemaining(null); setAccess(null); setQuestion(''); setAnswers([]); setConfirmReset(false); setResetNotice(''); setError(message);
     document.title = '店舗分析レポート';
   }, []);
   useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
@@ -148,7 +152,7 @@ function ReportVisit({ baseUrl, token }: { baseUrl: string; token: string }) {
     if (access && Date.now() >= access.until) { lock(EXPIRED); return; }
     if (access ? !access.report.questionEnabled || typeof remaining !== 'number' || remaining <= 0 || !question.trim() : !password.current?.value) return;
     const controller = new AbortController();
-    active.current = controller; setBusy(true); setError(''); if (opened) setRemaining(null);
+    active.current = controller; setBusy(true); setError(''); setConfirmReset(false); setResetNotice(''); if (opened) setRemaining(null);
     const current = () => active.current === controller && shareTokenFromFragment(window.location.hash) === token;
     const timeout = window.setTimeout(() => controller.abort(), opened ? 120_000 : 30_000);
     try {
@@ -188,6 +192,25 @@ function ReportVisit({ baseUrl, token }: { baseUrl: string; token: string }) {
     }
   }
 
+  function resetConversation() {
+    if (busy || active.current || !answers.length || !confirmReset) return;
+    // Answers are in-memory only. Do not abort a request, change quota, or erase the draft.
+    setAnswers([]);
+    setConfirmReset(false);
+    setResetNotice('このタブのやり取りをリセットしました。');
+  }
+
+  useLayoutEffect(() => {
+    const input = questionInput.current;
+    if (!resetNotice || !input || input.disabled) return;
+    // Restore focus after the transcript and confirmation have been removed.
+    input.focus({ preventScroll: true });
+    const { top, bottom } = input.getBoundingClientRect();
+    if (top < 0 || bottom > window.innerHeight) {
+      input.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+    }
+  }, [resetNotice]);
+
   if (unavailable) return <Unavailable/>;
   if (!access) return <main className="shared-report shared-report-message"><section className="panel share-opener">
     <span className="panel-kicker">SHARED REPORT</span><h1>店舗分析レポート</h1>
@@ -198,18 +221,35 @@ function ReportVisit({ baseUrl, token }: { baseUrl: string; token: string }) {
     </form>{error && <p role="alert">{error}</p>}
   </section></main>;
   return <SharedReportDocument data={access.report}>{access.report.questionEnabled && <section className="panel qa-panel share-followup" aria-labelledby="share-question-title">
-    <div className="qa-heading"><div><span className="panel-kicker">REPORT FOLLOW-UP</span><h3 id="share-question-title">レポートに質問する</h3></div></div>
-    <p>AIは公開されたレポート本文だけをもとに回答します。質問と回答はこのタブだけに表示されます。個人情報は入力しないでください。</p>
-    <p>上限は1リンク10回／日、全体では対象店舗数×10回／日（日本時間）。質問を許可した有効なリンクがある店舗だけを数え、同じ店舗に複数のリンクがあっても1店舗とします。</p>
-    <div className="conversation" aria-live="polite">{answers.map((item, i) => <div key={i} className="qa-pair"><div className="question-bubble">{item.question}</div><div className="answer-bubble"><SharedAnswer text={item.answer} question={item.question}/></div></div>)}</div>
+    <div className="share-qa-header">
+      <div><span className="panel-kicker">AI QUESTIONS</span><h2 id="share-question-title">レポートに質問する</h2></div>
+      <a href="#report-content" className="share-report-jump">レポート本文へ ↓</a>
+    </div>
     <div className="share-question-limit" id="share-question-limit" aria-live="polite" aria-atomic="true">
       <strong>{typeof remaining === 'number' ? `今日はあと${remaining}回` : remaining === 'unknown' ? '残り回数を確認できません' : '残り回数を確認中…'}</strong>
       <span>このリンクからの質問は1日10回までです（日本時間）。</span>
       {remaining === 0 && <span>本日の質問枠を使い切りました。</span>}
       {remaining === 'unknown' && <button type="button" onClick={() => refreshQuota(v => v+1)}>残り回数を再確認</button>}
     </div>
-    <form className="question-form" onSubmit={submit} autoComplete="off"><input aria-label="質問" aria-describedby="share-question-limit" placeholder="施策の根拠や優先順位を質問…" maxLength={2000} disabled={busy} value={question} onChange={e => setQuestion(e.target.value)}/><button disabled={busy || typeof remaining !== 'number' || remaining <= 0 || !question.trim()}>{busy ? '回答中…' : '送信　↗'}</button></form>
+    <form className="question-form" onSubmit={submit} autoComplete="off">
+      <input ref={questionInput} aria-label="質問" aria-describedby="share-question-limit" placeholder="営業時間や施策を質問…" maxLength={2000} disabled={busy} value={question} onChange={e => setQuestion(e.target.value)}/>
+      <button type="submit" disabled={busy || typeof remaining !== 'number' || remaining <= 0 || !question.trim()}>{busy ? '回答中…' : '送信　↗'}</button>
+    </form>
     {error && <p role="alert">{error}</p>}
+    <details className="share-qa-help">
+      <summary>回答の範囲と質問回数について</summary>
+      <p>AIは公開されたレポート本文だけをもとに回答します。質問と回答はこのタブだけに表示されます。個人情報は入力しないでください。</p>
+      <p>上限は1リンク10回／日、全体では対象店舗数×10回／日（日本時間）。質問を許可した有効なリンクがある店舗だけを数え、同じ店舗に複数のリンクがあっても1店舗とします。</p>
+    </details>
+    {!!answers.length && <div className="share-qa-history-header">
+      <h3>このタブのやり取り</h3><button ref={resetButton} type="button" aria-expanded={confirmReset} onClick={() => setConfirmReset(v => !v)} disabled={busy}>やり取りをリセット</button>
+    </div>}
+    {confirmReset && <div className="share-reset-confirm">
+      <p>このタブのやり取りを消します。使用済みの質問回数は戻りません。</p>
+      <div><button type="button" onClick={() => { setConfirmReset(false); resetButton.current?.focus({ preventScroll: true }); }}>キャンセル</button><button type="button" onClick={resetConversation}>リセットする</button></div>
+    </div>}
+    <div className="conversation" aria-live="polite">{answers.map((item, i) => <div key={i} className="qa-pair"><div className="question-bubble">{item.question}</div><div className="answer-bubble"><SharedAnswer text={item.answer} question={item.question}/></div></div>)}</div>
+    <div className="share-reset-status" role="status">{resetNotice}</div>
   </section>}</SharedReportDocument>;
 }
 
