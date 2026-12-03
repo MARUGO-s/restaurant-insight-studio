@@ -81,7 +81,8 @@ function integratedReport(text: string, forQuestion = false) {
       ...textFields(coverage, ["targetId", "site", "status", "scope", "limitation"]),
       sources: publicSourceUrls(coverage.sources),
     })),
-    detailSections: records(report.detailSections).map((section) => ({
+    // Exclude owner-only lineage before projecting section content for readers or AI.
+    detailSections: records(report.detailSections).filter((section) => section.id !== "owner-merge-lineage-v1").map((section) => ({
       ...textFields(section, ["title", "body"]), columns: strings(section.columns), chart: publicChart(section.chart),
       ...(forQuestion && typeof section.id === "string" && /^(?:prior|identity|reconciliation|measure|uncertainties)$/.test(section.id)
         ? { chronology: section.id } : {}),
