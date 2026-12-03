@@ -26,7 +26,10 @@ STORES = {
     'marugo-yotsuya': ('マルゴ四谷 / MARUGO YOTSUYA', 'marugo-s.com'),
     'bistro-cavacava': ('BISTRO CAVA CAVA（ビストロ サヴァサヴァ）', 'bistro-cavacava.com'),
     'sushi-koruri': ('鮨こるり / SUSHI KORURI', 'sushi-koruri.com'),
+    'marugo-s': ('マルゴエス / MARUGO S', 'marugo-s.com'),
 }
+LEGACY_DEFAULT_STORES = ('marugo-shinjuku', 'marugo-yotsuya', 'bistro-cavacava', 'sushi-koruri')
+OFFICIAL_PATHS = {'marugo-yotsuya': '/yotsuya', 'marugo-s': '/s'}
 CHAPTERS = 'summary booking menus words copy sale identity baseline cross tabelog reviewsFull maps x insta platform master actions limits sources changes'.split()
 MAX_HTML = 4 * 1024 * 1024
 PROFILE = ('.hermes', 'profiles', 'u30b0-u30eb-u30e1-u30b5-u30a4-u30c8-u30c1-u30a7-u30c3-u30ab')
@@ -131,7 +134,7 @@ def read_owner(home) -> dict[str,str]:
     return obj
 
 
-HOSTS = set('bar-maru5.com marugo-s.com sushi-koruri.com bistro-cavacava.com tabelog.com selection.tabelog.com retty.me restaurant.ikyu.com r.gnavi.co.jp www.hotpepper.jp x.com www.instagram.com instagram.com yoyaku.toreta.in reserve.toretaasia.com www.google.com maps.google.com www.google.co.jp map.yahoo.co.jp atpress.ne.jp www.atpress.ne.jp g757426.gorp.jp g757428.gorp.jp tblg.k-img.com imgfp.hotp.jp'.split()) | {'www.' + v[1] for v in STORES.values()}
+HOSTS = set('bar-maru5.com marugo-s.com sushi-koruri.com bistro-cavacava.com tabelog.com selection.tabelog.com retty.me restaurant.ikyu.com r.gnavi.co.jp www.hotpepper.jp x.com www.instagram.com instagram.com yoyaku.toreta.in reserve.toretaasia.com www.google.com maps.google.com www.google.co.jp map.yahoo.co.jp atpress.ne.jp www.atpress.ne.jp g757426.gorp.jp g757428.gorp.jp www.tokyo-dome.co.jp tokyo-dome.co.jp 05-marugo-group.com maps.app.goo.gl tblg.k-img.com imgfp.hotp.jp'.split()) | {'www.' + v[1] for v in STORES.values()}
 ID = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,59}')
 PUBLIC_FILTERS = {'mode': {'owner', 'user'}, 'rvw_part': {'all'}, 'lang': {'ja'}, 'hl': {'ja'}, 'sby': {'D'}, 'srt': {'create', 'visit'}, 'meal_period': {'dinner', 'lunch'}}
 PATH_OR_URL = re.compile(r'(?:[a-z][a-z0-9+.-]{1,15}://|(?:file|data|javascript):|/(?:Users|home|Volumes|private|tmp|var|etc|opt|mnt|root|Library)/|\b(?:reports/weekly-gourmet|\.hermes|archive)/|(?:~|\.\.)/|[a-z]:[\\/]|\\\\)[^\s<>「」（）]*', re.I)
@@ -141,14 +144,17 @@ SECRET = re.compile(r'(?:\b(?:sbp_|sb_secret_|sk-(?:proj-)?|gh[pousr]_|github_pa
 def public_href(value):
     # No relative links, userinfo, custom ports, signed CDN links or open-ended
     # query parameters. Never follow links, including for validation.
-    if len(value) > 2000 or not value.startswith('https://'):
+    if len(value) > 2000 or not value.startswith('https://') or any(c.isspace() for c in value):
         return None
-    decoded = unquote(value)
-    if any(ord(c) < 32 or c in '\\<>"' for c in decoded) or SECRET.search(decoded):
+    if re.search(r'%(?![0-9a-fA-F]{2})', value):
         return None
     try:
+        decoded = unquote(value, errors='strict')
+        if any(ord(c) < 32 or c in '\\<>"' for c in decoded) or SECRET.search(decoded):
+            return None
         u = urlsplit(value)
-        if PATH_OR_URL.search(unquote(u.path)):
+        path = unquote(u.path, errors='strict')
+        if path.startswith('//') or PATH_OR_URL.search(path):
             return None
         if u.netloc not in HOSTS or u.fragment or re.search(r'(?:login|oauth|token|signature|private|password|invite|/auth/|/share/|/redirect|\.\.|://|%[0-9a-f]{2})', unquote(u.path), re.I):
             return None
@@ -244,6 +250,7 @@ class PrivateCopy(HTMLParser):
     def __init__(self, slug, day):
         super().__init__(convert_charrefs=True)
         self.label, self.official = STORES[slug]
+        self.official_path = OFFICIAL_PATHS.get(slug, '')
         self.day = day
         self.stack, self.out = [], ['<!doctype html>']
         self.sections, self.toc, self.ids, self.refs = [], [], set(), set()
@@ -277,7 +284,11 @@ class PrivateCopy(HTMLParser):
             elif public_href(href):
                 kept.update(href=href, rel='noreferrer noopener')
                 if any(t == 'li' and i in self.source_ids for t, i in self.stack):
-                    self.official_link |= urlsplit(href).netloc in (self.official, 'www.' + self.official)
+                    # Only the literal homepage counts; query links remain ordinary sources.
+                    self.official_link |= href.removesuffix('/') in (
+                        f'https://{self.official}{self.official_path}',
+                        f'https://www.{self.official}{self.official_path}',
+                    )
         if tag == 'img':
             self.photos += 1
             check(self.photos <= 20, 'too many embedded photos')
@@ -431,7 +442,7 @@ def import_one(api, cfg, item):
 def run(home, day, store, apply, emit):
     # Preflight *every* selected file before reading private config or PAT.
     items = []
-    for slug in ([store] if store is not None else STORES):
+    for slug in ((store,) if store is not None else LEGACY_DEFAULT_STORES):
         validate_target(slug, day)
         try:
             items.append(prepare(slug, day, read_target(home, slug, day)))

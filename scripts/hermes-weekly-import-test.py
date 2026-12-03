@@ -46,6 +46,44 @@ class ReportTests(unittest.TestCase):
         for expected in (IMAGE, 'href="#reviewsFull"', 'href="https://sushi-koruri.com/"', '東京', '写真'):
             self.assertIn(expected, one['html'])
 
+    def test_source_urls_with_raw_space_are_not_kept(self):
+        self.assertIsNone(self.mod.public_href('https://sushi-koruri.com/menu page'))
+        self.assertEqual(self.mod.public_href('https://sushi-koruri.com/menu%20page'), 'https://sushi-koruri.com/menu%20page')
+
+    def test_marugo_s_accepts_its_own_official_path_only(self):
+        report = sample().replace(LABEL, 'マルゴエス / MARUGO S').replace('https://sushi-koruri.com/', 'https://marugo-s.com/s/')
+        info = self.mod.prepare('marugo-s', DATE, report.encode())
+        self.assertEqual(info['name'], 'マルゴエス / MARUGO S')
+        for url in ('https://marugo-s.com/', 'https://marugo-s.com/yotsuya/', 'https://marugo-s.com/s/elsewhere'):
+            with self.subTest(url=url), self.assertRaises(self.mod.Refused):
+                self.mod.prepare('marugo-s', DATE, report.replace('https://marugo-s.com/s/',url).encode())
+
+    def test_legacy_default_preflights_only_the_original_four_stores(self):
+        default = ['marugo-shinjuku', 'marugo-yotsuya', 'bistro-cavacava', 'sushi-koruri']
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            profile = home.joinpath(*self.mod.PROFILE)
+            for slug in (*default, 'marugo-s'):
+                label, host = self.mod.STORES[slug]
+                suffix = {'marugo-yotsuya': '/yotsuya/', 'marugo-s': '/s/'}.get(slug, '/')
+                file = profile / 'reports' / 'weekly-gourmet' / slug / DATE / 'report.html'
+                file.parent.mkdir(parents=True)
+                report = sample().replace(LABEL, label).replace('https://sushi-koruri.com/', 'https://' + host + suffix)
+                file.write_text(report, encoding='utf-8')
+            profile.chmod(0o700)
+            events = []
+            self.mod.run(home, DATE, None, False, events.append)
+            self.assertEqual([e['store'] for e in events], default)
+            events.clear()
+            self.mod.run(home, DATE, 'marugo-s', False, events.append)
+            self.assertEqual([e['store'] for e in events], ['marugo-s'])
+            self.assertEqual(events[0]['status'], 'dry-run')
+
+    def test_legacy_help_describes_the_four_store_default(self):
+        help_text = self.mod.subprocess.check_output([self.mod.sys.executable, '-ISB', str(SCRIPT), '--help'], text=True)
+        self.assertIn('one store (default: all four)', help_text)
+        self.assertIn('marugo-s', help_text)
+
     def test_self_closing_void_tags_preserve_canonical_bytes(self):
         normal = sample().replace('<title>', '<meta charset="utf-8"><title>').replace('</nav>', '</nav><hr>')
         slash = normal.replace('<br>', '<br/>').replace('<hr>', '<hr />').replace('alt="写真">', 'alt="写真" />').replace('charset="utf-8">', 'charset="utf-8"/>')
@@ -138,7 +176,7 @@ class ReportTests(unittest.TestCase):
     def test_transport_pins_origin_keeps_token_in_memory_and_never_redirects(self):
         self.assertTrue(hasattr(self.mod, 'Management'), 'fixed transport missing')
         fake = 'sbp_' + 'a'*40
-        with mock.patch.object(self.mod.subprocess, 'run') as run:
+        with mock.patch.object(self.mod.sys, 'platform', 'darwin'), mock.patch.object(self.mod.subprocess, 'run') as run:
             for wire in (fake.encode(), b'go-keyring-base64:'+base64.b64encode(fake.encode())):
                 run.return_value.stdout = wire+b'\n'
                 run.return_value.returncode = 0
@@ -148,7 +186,7 @@ class ReportTests(unittest.TestCase):
                 self.assertNotIn(fake, repr(argv)); self.assertEqual(opts['env'],{})
             run.return_value.stdout = b'wrong-key'
             with self.assertRaises(self.mod.Refused): self.mod.keychain_token()
-        with mock.patch.object(self.mod.http.client,'HTTPSConnection') as factory:
+        with mock.patch.object(self.mod.ssl,'SSLContext') as tls, mock.patch.object(self.mod.http.client,'HTTPSConnection') as factory:
             con = factory.return_value
             response = con.getresponse.return_value
             response.status = 307

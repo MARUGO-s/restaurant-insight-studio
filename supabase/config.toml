@@ -10,3 +10,8 @@ verify_jwt = false
 # This endpoint authorizes one report with its owner-issued capability token.
 [functions.restaurant-report-share]
 verify_jwt = false
+
+# Dedicated machine client authenticates every bounded request with Ed25519.
+# This does not alter Auth or bypass the handler signature and database guards.
+[functions.restaurant-hermes-ingest]
+verify_jwt = false
