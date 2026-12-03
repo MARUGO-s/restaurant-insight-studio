@@ -2,6 +2,8 @@
 
 これは完成済みHTMLを指定した既存アカウントのライブラリに取り込む、macOS用の単独クライアントです。**有料生成・再分析・公開ページ作成・公開配信は行いません。** 元のHTML、台帳、写真、退避済みの号は変更しません。ジョブを変更する手順でも、DBをインストールする手順でもありません。
 
+クラウド版Hermesの定期保存はこのMac用手順ではなく、[クラウド取込みの運用](hermes-cloud-ingest.md)を参照。
+
 ## 初回セットアップ（運用担当者のみ）
 
 1. 本番利用は、SQL担当が対象プロジェクト `ycsqfajidusuibqljjwr` の `public.restaurant_insight_hermes_reports` と `public.restaurant_insight_import_hermes_report(uuid,text,text,date,text,text)`、所有者別読取権限、再試行時の版保持を検証した後に限ります。接続先の出典は `.github/workflows/pages.yml` の `VITE_SUPABASE_URL`。他プロジェクトへの切替機能はありません。
