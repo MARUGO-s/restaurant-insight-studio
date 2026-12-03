@@ -9,13 +9,17 @@ end;
 $$;
 
 -- Remember registrations even when the normal trash UI permanently purges the
--- app row. Do not reference its ID by FK or retain a report body or hash here.
+-- app row. Bind the original input and output digests at first save; retain no
+-- report bodies and no FK to an input or output report.
 -- Account deletion removes the corresponding private registration metadata.
 create table ris_hermes_cloud_ingest.hermes_merge_registrations (
   owner_id uuid not null references auth.users(id) on delete cascade,
   prior_id uuid not null,
   hermes_id uuid not null,
   report_id uuid not null,
+  prior_sha256 text collate "C" not null check (prior_sha256 ~ '^[0-9a-f]{64}$'),
+  hermes_sha256 text collate "C" not null check (hermes_sha256 ~ '^[0-9a-f]{64}$'),
+  report_sha256 text collate "C" not null check (report_sha256 ~ '^[0-9a-f]{64}$'),
   primary key (owner_id,prior_id,hermes_id),
   unique (owner_id,report_id)
 );
@@ -69,12 +73,14 @@ begin
   exception when data_exception or program_limit_exceeded then
     raise exception 'Invalid Hermes merge JSON' using errcode = '22023';
   end;
+  -- Accept only the direct document; the renderer can prefer a report envelope.
   if v_body is null
     or jsonb_typeof(v_body->'merge') is distinct from 'object'
     or v_body #> '{merge,sourceReportIds}' is distinct from jsonb_build_array(p_prior_id,p_hermes_id)
     or jsonb_typeof(v_body->'keyFindings') is distinct from 'array'
     or jsonb_typeof(v_body->'actionPlan') is distinct from 'array'
     or jsonb_typeof(v_body->'detailSections') is distinct from 'array'
+    or v_body ? 'report'
     or v_body ? 'referenceFiles' then
     raise exception 'Invalid Hermes merge JSON structure' using errcode = '22023';
   end if;
@@ -159,21 +165,31 @@ revoke all on function ris_hermes_cloud_ingest.check_hermes_merge_sources(uuid,u
   from public, anon, authenticated, service_role;
 
 create function ris_hermes_cloud_ingest.find_hermes_merge(
-  p_owner uuid, p_prior_id uuid, p_hermes_id uuid, p_report_sha256 text
+  p_owner uuid, p_prior_id uuid, p_hermes_id uuid, p_prior_sha256 text, p_hermes_sha256 text, p_report_sha256 text
 ) returns jsonb language plpgsql stable security invoker set search_path = '' as $$
 declare
   v_row public.restaurant_insight_reports%rowtype;
-  v_registered_id uuid;
+  v_registration ris_hermes_cloud_ingest.hermes_merge_registrations%rowtype;
   v_receipt jsonb;
 begin
-  select reg.report_id into v_registered_id from ris_hermes_cloud_ingest.hermes_merge_registrations reg
+  select reg.* into v_registration from ris_hermes_cloud_ingest.hermes_merge_registrations reg
     where reg.owner_id = p_owner and reg.prior_id = p_prior_id and reg.hermes_id = p_hermes_id;
+  if found then
+    if v_registration.prior_sha256 collate "C" is distinct from p_prior_sha256
+      or v_registration.hermes_sha256 collate "C" is distinct from p_hermes_sha256 then
+      raise exception 'Hermes merge pair has different original digests' using errcode = '23505';
+    end if;
+    if v_registration.report_sha256 collate "C" is distinct from p_report_sha256 then
+      raise exception 'Hermes merge pair has a different report' using errcode = '23505';
+    end if;
+  end if;
   for v_row in select r.* from public.restaurant_insight_reports r
     where r.user_id = p_owner and r.source = 'merged' and r.source_report_ids = array[p_prior_id,p_hermes_id]
     limit 2
   loop
+    -- Only this RPC's first save attests a pair; do not adopt legacy rows.
     if v_receipt is not null or v_row.deleted_at is not null
-      or (v_registered_id is not null and v_registered_id <> v_row.id) then
+      or v_registration.report_id is distinct from v_row.id then
       raise exception 'Hermes merge pair already registered or deleted' using errcode = '23505';
     end if;
     if octet_length(v_row.report) not between 1 and 1048576
@@ -183,13 +199,13 @@ begin
     perform ris_hermes_cloud_ingest.check_hermes_merge_body(p_prior_id,p_hermes_id,p_report_sha256,v_row.report);
     v_receipt := jsonb_build_object('id',v_row.id,'created_at',v_row.created_at,'report_sha256',p_report_sha256);
   end loop;
-  if v_receipt is null and v_registered_id is not null then
+  if v_receipt is null and v_registration.report_id is not null then
     raise exception 'Hermes merge pair already registered or deleted' using errcode = '23505';
   end if;
   return v_receipt;
 end;
 $$;
-revoke all on function ris_hermes_cloud_ingest.find_hermes_merge(uuid,uuid,uuid,text)
+revoke all on function ris_hermes_cloud_ingest.find_hermes_merge(uuid,uuid,uuid,text,text,text)
   from public, anon, authenticated, service_role;
 
 create function public.restaurant_insight_cloud_save_hermes_merge(
@@ -234,7 +250,7 @@ begin
   perform from public.restaurant_insight_reports r
     where r.user_id = v_owner and r.source = 'merged' and r.source_report_ids = array[p_prior_id,p_hermes_id]
     limit 2 for share;
-  v_receipt := ris_hermes_cloud_ingest.find_hermes_merge(v_owner,p_prior_id,p_hermes_id,p_report_sha256);
+  v_receipt := ris_hermes_cloud_ingest.find_hermes_merge(v_owner,p_prior_id,p_hermes_id,p_prior_sha256,p_hermes_sha256,p_report_sha256);
   if v_receipt is null then
     -- Do not copy any JSON-supplied metadata, source links, shares or references
     -- into separately exposed columns. Only the pinned public site is listed;
@@ -246,11 +262,11 @@ begin
     values (v_owner,v_store_name || '｜統合版＋Hermes',v_official,'merged',array[p_prior_id,p_hermes_id],
       jsonb_build_array(jsonb_build_object('id','official','name','公式サイト','url',v_official)),'[]'::jsonb,'',p_report)
     returning jsonb_build_object('id',r.id,'created_at',r.created_at,'report_sha256',p_report_sha256) into v_receipt;
+    insert into ris_hermes_cloud_ingest.hermes_merge_registrations
+      (owner_id,prior_id,hermes_id,report_id,prior_sha256,hermes_sha256,report_sha256)
+    values (v_owner,p_prior_id,p_hermes_id,(v_receipt->>'id')::uuid,p_prior_sha256,p_hermes_sha256,p_report_sha256);
     v_inserted := true;
   end if;
-  insert into ris_hermes_cloud_ingest.hermes_merge_registrations (owner_id,prior_id,hermes_id,report_id)
-    values (v_owner,p_prior_id,p_hermes_id,(v_receipt->>'id')::uuid)
-    on conflict (owner_id,prior_id,hermes_id) do nothing;
   return v_receipt || jsonb_build_object('inserted',v_inserted);
 end;
 $$;
@@ -267,7 +283,7 @@ begin
   perform ris_hermes_cloud_ingest.check_hermes_merge_target(p_prior_id,p_hermes_id,p_prior_sha256,p_hermes_sha256,p_report_sha256);
   v_owner := ris_hermes_cloud_ingest.require_owner();
   perform ris_hermes_cloud_ingest.check_hermes_merge_sources(v_owner,p_prior_id,p_hermes_id,p_prior_sha256,p_hermes_sha256);
-  return ris_hermes_cloud_ingest.find_hermes_merge(v_owner,p_prior_id,p_hermes_id,p_report_sha256);
+  return ris_hermes_cloud_ingest.find_hermes_merge(v_owner,p_prior_id,p_hermes_id,p_prior_sha256,p_hermes_sha256,p_report_sha256);
 end;
 $$;
 revoke all on function public.restaurant_insight_cloud_verify_hermes_merge(uuid,uuid,text,text,text)

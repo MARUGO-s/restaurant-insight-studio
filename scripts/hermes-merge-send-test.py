@@ -195,6 +195,21 @@ class SenderTests(unittest.TestCase):
                 got = self.cli()
                 self.assertEqual((got.returncode, got.stdout), (1, ''))
 
+    def test_top_level_report_field_in_authored_document_is_rejected_in_all_modes(self):
+        sender = self.sender()
+        for nested in ({'intro': 'sample'}, [], None, False, 0, ''):
+            obj = dict(json.loads(REPORT), report=nested)
+            self.write_packet(packet(json.dumps(obj)))
+            for mode in ('--dry-run', '--verify', '--apply'):
+                with self.subTest(value=nested, mode=mode), \
+                        mock.patch.object(sender, '_load_key') as key, \
+                        mock.patch.object(http.client, 'HTTPSConnection') as net:
+                    code, out, err = self.invoke(sender, mode)
+                    key.assert_not_called()
+                    net.assert_not_called()
+                    self.assertEqual((code, out), (1, ''))
+                    self.assertIn('private merge packet unavailable, unsafe or invalid', err)
+
     def test_malformed_packets_fail_before_accessing_any_key_or_network(self):
         sender = self.sender()
         raw = json.dumps(packet()).encode()

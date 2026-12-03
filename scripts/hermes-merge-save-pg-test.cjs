@@ -19,6 +19,7 @@ const reports = 'public.restaurant_insight_reports';
 const hermes = 'public.restaurant_insight_hermes_reports';
 const binding = 'ris_hermes_cloud_ingest.owner_binding';
 const bind = 'ris_hermes_cloud_ingest.bind_owner';
+const registrations = 'ris_hermes_cloud_ingest.hermes_merge_registrations';
 const shares = 'public.restaurant_insight_report_shares';
 const saveRpc = 'public.restaurant_insight_cloud_save_hermes_merge';
 const verifyRpc = 'public.restaurant_insight_cloud_verify_hermes_merge';
@@ -116,6 +117,7 @@ async function acceptance(db, connect) {
   };
   const prior = await seedPrior(), original = await seedHermes();
   const report = body(prior, original), args = pair(prior, original, report);
+  const claimsFor = input => rowSet(db,registrations,'where owner_id=$1 and prior_id=$2 and hermes_id=$3',[owner,...input.slice(0,2)]);
   await db.query(`insert into ${shares} (report_id,token) values ($1,repeat('a',64))`, [prior.id]);
   const runs = 'public.restaurant_insight_runs', jobs = 'public.restaurant_insight_jobs';
   const { id:run } = await one(db,`select public.restaurant_insight_queue_merge_run($1,$2) id`, [owner,{
@@ -136,6 +138,11 @@ async function acceptance(db, connect) {
   assert.ok(Number.isFinite(Date.parse(receipt.created_at)));
   const expected = { id:receipt.id, created_at:receipt.created_at, report_sha256:hash(report) };
   assert.deepEqual(receipt, { ...expected, inserted:true });
+  const originalClaim = [{row:{
+    owner_id:owner, prior_id:prior.id, hermes_id:original.id, report_id:receipt.id,
+    prior_sha256:args[2], hermes_sha256:args[3], report_sha256:args[4],
+  }}];
+  assert.deepEqual(await claimsFor(args),originalClaim,'the first save binds the digests without retaining any body');
   for (const zone of ['UTC','Asia/Tokyo']) {
     await service.query('begin read only');
     await service.query('select set_config($1,$2,true)',['TimeZone',zone]);
@@ -155,7 +162,7 @@ async function acceptance(db, connect) {
     await rejects(() => save(c,args),'42501');
     await rejects(() => verify(c,args),'42501');
   }
-  await rejects(() => service.query('select * from ris_hermes_cloud_ingest.hermes_merge_registrations'),'42501');
+  await rejects(() => service.query(`select * from ${registrations}`),'42501');
   await rejects(() => service.query('select ris_hermes_cloud_ingest.require_owner()'),'42501');
   for (const [who,visible] of [[owner,true],[other,false]]) {
     const c=await connect(); await c.query('set role authenticated');
@@ -178,10 +185,48 @@ async function acceptance(db, connect) {
   }
   console.log('PASS: service-only RPCs, private ledger, app RLS and preflight eligibility');
 
+  const rejectBoth = async (input,code) => { await rejects(() => save(service,input),code); await rejects(() => verify(service,input),code); };
   assert.deepEqual(await save(service,args), {...receipt,inserted:false});
   const changed = pair(prior,original,report+' ');
-  await rejects(() => save(service,changed),'23505');
-  await rejects(() => verify(service,changed),'23505');
+  await rejectBoth(changed,'23505');
+
+  // Trusted fixture revisions on each input in isolation. Matching the new
+  // bytes (and the Hermes metadata hash) is not the original attestation.
+  const revisedPrior = prior.report+'改訂';
+  await db.query(`update ${reports} set report=$2 where id=$1`,[prior.id,revisedPrior]);
+  await rejectBoth(args,'22000');
+  await rejectBoth(pair({...prior,report:revisedPrior},original,report),'23505');
+  await db.query(`update ${reports} set report=$2 where id=$1`,[prior.id,prior.report]);
+
+  const revisedOriginal = original.report_html+'<!-- 改訂 -->';
+  const revisedOriginalSha = hash(revisedOriginal);
+  await db.query(`update ${hermes} set report_html=$2,content_sha256=$3 where id=$1`,[original.id,revisedOriginal,revisedOriginalSha]);
+  await rejectBoth(args,'22000');
+  await rejectBoth(pair(prior,{...original,content_sha256:revisedOriginalSha},report),'23505');
+  await db.query(`update ${hermes} set report_html=$2,content_sha256=$3 where id=$1`,[original.id,original.report_html,original.content_sha256]);
+
+  // A claim cannot stand in for a fresh hash of the actual stored output.
+  await db.query(`update ${reports} set report=$2 where id=$1`,[receipt.id,changed[5]]);
+  await rejectBoth(args,'23505');
+  await rejectBoth(changed,'23505');
+  await db.query(`update ${reports} set report=$2 where id=$1`,[receipt.id,report]);
+  assert.deepEqual(await verify(service,args),expected);
+  assert.deepEqual(await save(service,args),{...receipt,inserted:false});
+  assert.deepEqual(await claimsFor(args),originalClaim);
+  console.log('PASS: original input and output digests remain bound; stored output is freshly hashed');
+
+  const legacyPrior = await seedPrior(), legacyOriginal = await seedHermes();
+  const legacyArgs = originalFor(legacyPrior,legacyOriginal);
+  await seedPrior({ids:legacyArgs.slice(0,2),text:legacyArgs[5]});
+  const legacyRows = () => rowSet(db,reports,'where user_id=$1 and source_report_ids=array[$2::uuid,$3]',
+    [owner,...legacyArgs.slice(0,2)]);
+  const legacyBefore = await legacyRows();
+  assert.equal(legacyBefore.length,1);
+  assert.deepEqual(await claimsFor(legacyArgs),[]);
+  await rejectBoth(legacyArgs,'23505');
+  assert.deepEqual(await claimsFor(legacyArgs),[]);
+  assert.deepEqual(await legacyRows(),legacyBefore);
+  console.log('PASS: a matching legacy pair without an attestation conflicts without adoption');
 
   const parent = await seedPrior({ids:[receipt.id,randomUUID()]});
   const reused = pair(parent,original,body(parent,original));
@@ -207,6 +252,7 @@ async function acceptance(db, connect) {
   await rejects(() => verify(service,args),'23505');
   await rejects(() => save(service,reused),'22023');
   assert.equal((await one(db,`select count(*)::int n from ${reports} where source_report_ids=array[$1::uuid,$2]`,args.slice(0,2))).n,0);
+  assert.deepEqual(await claimsFor(args),originalClaim);
   console.log('PASS: soft trash and hard purge do not revive the pair');
 
   for (const [slug,official,alias] of [
@@ -220,7 +266,6 @@ async function acceptance(db, connect) {
     const r = await save(service,originalFor(p,h));
     assert.deepEqual(await one(db,`select store_url from ${reports} where id=$1`,[r.id]),{store_url:official});
   }
-  const rejectBoth = async (input,code) => { await rejects(() => save(service,input),code); await rejects(() => verify(service,input),code); };
   for (const url of ['http://marugo-s.com/s/','https://marugo-s.com/','https://marugo-s.com/yotsuya/',
     'https://marugo-s.com/s/booking','https://marugo-s.com/s//','https://marugo-s.com/s/?mode=owner',
     'https://marugo-s.com/s/#s','https://marugo-s.com:443/s/','https://guest@marugo-s.com/s/',
@@ -254,6 +299,13 @@ async function acceptance(db, connect) {
     body(testPrior,testHermes,{referenceFiles:[{name:'fixture private reference'}]})]) {
     await rejects(() => save(service,pair(testPrior,testHermes,b)),'22023');
   }
+  for (const value of [null,false,0,'',[],{}]) {
+    const wrapped = body(testPrior,testHermes,{report:value});
+    await rejects(() => save(service,pair(testPrior,testHermes,wrapped)),'22023');
+  }
+  assert.deepEqual(await claimsFor(valid),[]);
+  assert.equal(await verify(service,valid),null);
+  console.log('PASS: a top-level report member is rejected for every JSON value type');
   await rejects(() => save(service,[...valid.slice(0,5),valid[5].trim()]),'22023');
   await db.query(`update ${reports} set report=report||' ' where id=$1`,[testPrior.id]);
   await rejectBoth(valid,'22000');
@@ -331,6 +383,7 @@ async function acceptance(db, connect) {
     await service.query('rollback');
     for (const {pending} of mutations) assert.equal((await pending).rowCount,1);
     assert.equal(await countPair(held),0);
+    assert.deepEqual(await claimsFor(held),[]);
     assert.equal(await verify(waiter,held),null);
   } finally {
     await service.query('rollback');

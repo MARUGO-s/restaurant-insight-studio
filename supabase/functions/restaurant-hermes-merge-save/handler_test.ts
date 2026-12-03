@@ -353,6 +353,19 @@ Deno.test("save rejects invalid structured report, wrong hash, and invalid linea
   equal(calls.length, 0, "no invalid report RPCs");
 });
 
+Deno.test("signed save rejects a top-level report field in the authored document", async () => {
+  const { handler, calls } = capture(null);
+  for (const value of [{ intro: "sample" }, [], null, false, 0, ""]) {
+    const report = JSON.stringify({ ...REPORT, report: value });
+    const response = await handler(
+      await signedJson(await argumentsFor("save", report)),
+    );
+    equal(response.status, 400, `status for report=${JSON.stringify(value)}`);
+    equal(await response.json(), { error: "invalid_report" }, "error");
+  }
+  equal(calls.length, 0, "no RPC for rejected report fields");
+});
+
 Deno.test("RPC receipt is exact and fails closed on malformed or exceptional upstream", async () => {
   const receipt = await RECEIPT();
   for (const action of ["save", "verify"] as const) {

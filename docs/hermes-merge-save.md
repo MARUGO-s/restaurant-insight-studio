@@ -17,6 +17,12 @@ an anonymous upload button or a browser service-role credential.
    that already has the separate owner-lineage overlay, apply the guarded
    Marugo S exact slug/title mapping migration too. Verify that both the
    generic owner lineage RPC and the selected original resolve the new branch.
+   Before enabling this writer, verify ownership-only sections are removed by
+   the actual shared reader and question-context pipelines. On a live deployment
+   that has a separate database overlay, pin its deployed Edge version and
+   confirm both routes reach the live server-side projection; do not overwrite
+   that bundle with a baseline build missing the overlay. Verify with a
+   synthetic owner-only chapter and no published report or provider call.
 2. Generate a **separate Ed25519 signing key** in the existing private runner
    directory as `cloud-merge-ed25519.pem`, mode 0600, with a restrictive umask.
    Do not export or transfer the private key. Inject only the unpadded base64url

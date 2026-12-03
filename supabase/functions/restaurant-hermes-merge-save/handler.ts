@@ -112,8 +112,10 @@ function validReport(text: string, input: Verify): boolean {
   } catch {
     return false;
   }
+  // The renderer can treat a top-level "report" as a wrapper, not authored content.
   if (
-    !object(report) || !Array.isArray(report.keyFindings) ||
+    !object(report) || Object.hasOwn(report, "report") ||
+    !Array.isArray(report.keyFindings) ||
     !Array.isArray(report.actionPlan) ||
     !Array.isArray(report.detailSections) ||
     !object(report.merge) || Object.hasOwn(report, "referenceFiles") ||

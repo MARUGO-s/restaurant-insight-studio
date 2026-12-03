@@ -118,7 +118,8 @@ def _prepare(path):
         if not 0 < len(raw) <= MAX_REPORT or hashlib.sha256(raw).hexdigest() != packet['report_sha256']:
             raise ValueError('invalid report size or hash')
         report = _json(raw)
-        if type(report) is not dict or type(report.get('merge')) is not dict:
+        # The renderer can treat a top-level 'report' as a wrapper, not authored content.
+        if type(report) is not dict or 'report' in report or type(report.get('merge')) is not dict:
             raise ValueError('invalid merge report')
         for key in ('keyFindings', 'actionPlan', 'detailSections'):
             field = report.get(key)
