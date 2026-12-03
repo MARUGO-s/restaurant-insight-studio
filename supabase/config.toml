@@ -15,3 +15,7 @@ verify_jwt = false
 # This does not alter Auth or bypass the handler signature and database guards.
 [functions.restaurant-hermes-ingest]
 verify_jwt = false
+
+# Dedicated completed-merge registration requires an independent Ed25519 signature.
+[functions.restaurant-hermes-merge-save]
+verify_jwt = false
