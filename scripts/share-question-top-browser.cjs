@@ -47,26 +47,63 @@ const unlock=async()=>{await page.getByLabel('閲覧パスワード').fill('fixt
 assert.equal(await page.locator('.share-followup').count(),0); await unlock();
 const ask=async text=>{await page.getByLabel('質問',{exact:true}).fill(text);await page.getByRole('button',{name:/送信/}).click();};
 const quota=page.getByText('今日はあと10回',{exact:true}); await quota.waitFor();
-const qa=page.locator('.share-followup'), article=page.locator('article.report-panel');
+const qa=page.locator('.share-followup'), article=page.locator('article.report-panel'), examples=page.getByRole('group',{name:'質問例'});
 if(old){assert.equal(await qa.evaluate(el=>!!(el.compareDocumentPosition(document.querySelector('article.report-panel')) & Node.DOCUMENT_POSITION_PRECEDING)),true); await ask(question); await qa.getByRole('table').waitFor(); await page.getByText('今日はあと9回',{exact:true}).waitFor(); await page.evaluate(()=>document.fonts.ready); await qa.scrollIntoViewIfNeeded(); if(width===1084||width===390)await page.screenshot({path:path.join(dir,`before-${width}.png`),animations:'disabled'});}
 else {
 assert.equal(await qa.evaluate(el=>el.previousElementSibling?.matches('.shared-report-header')&&el.nextElementSibling?.matches('article.report-panel')),true,'question panel immediately below title, before article');
 const form=qa.locator('form'), input=qa.getByRole('textbox',{name:'質問'}), reset=qa.getByRole('button',{name:'やり取りをリセット',exact:true});
 assert.equal(await reset.count(),0);
+if(process.env.RIS_SKIP_EXAMPLES!=='1'){
+  const labels=['一番先にやるべきことは？','サイトごとの掲載の違いは？','お客様の評価・不満は？','前回から何が変わった？','どう直して、効果を確かめる？'];
+  const buttons=examples.getByRole('button');
+  assert.deepEqual(await buttons.allTextContents(),labels,'five distinct examples in the real reader');
+  assert.equal(await examples.evaluate(el=>el.previousElementSibling?.matches('.question-form')),true);
+  const beforeExamples=traffic.slice(), filled=[];
+  for(let i=0;i<labels.length;i++){
+    const button=buttons.nth(i); if(i===0)await button.press('Enter'); else await button.click();
+    const value=await input.inputValue(); assert.ok(value.includes(labels[i])&&value.length<=2000);
+    assert.equal(await input.evaluate(el=>el===document.activeElement),true);
+    assert.equal(await input.evaluate(el=>el.tagName==='TEXTAREA'&&el.scrollHeight<=el.clientHeight+1),true,'full example visible before sending');
+    if(i===0 && width===390){
+      await page.evaluate(()=>document.fonts.ready); await page.evaluate(()=>window.scrollTo({top:0,behavior:'instant'}));
+      await page.screenshot({path:path.join(dir,'selected-390.png'),animations:'disabled'});
+      await input.evaluate(el=>el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true,isComposing:true})));
+    }
+    filled.push(value);
+  }
+  assert.equal(new Set(filled).size,5); assert.deepEqual(traffic,beforeExamples);
+  assert.equal(await quota.isVisible(),true); assert.equal(await qa.getByRole('button',{name:/送信/}).isEnabled(),true);
+  await input.fill('自分で書いた下書き'); assert.equal(await buttons.first().isDisabled(),true);
+  assert.equal(await input.inputValue(),'自分で書いた下書き'); await input.clear();
+  assert.equal(await buttons.first().isEnabled(),true);
+  await input.fill(filled[0]);
+  assert.equal(await buttons.nth(1).isDisabled(),true,'a manually pasted exact template is still a protected draft');
+  assert.equal(await input.inputValue(),filled[0]); await input.clear();
+  await buttons.first().click();
+  await input.fill(`${filled[0]} 追記`); await input.fill(filled[0]);
+  assert.equal(await buttons.nth(1).isDisabled(),true,'editing and manually restoring a template leaves a protected draft');
+  assert.equal(await input.inputValue(),filled[0]); await input.clear();
+}
 const live=qa.locator('.conversation[aria-live=polite]');
 assert.notEqual(await live.evaluate(el=>getComputedStyle(el).display),'none','initial transcript live region stays exposed when empty');
 const place=async()=>{const limit=await qa.locator('#share-question-limit').boundingBox(), field=await input.boundingBox(); assert.ok(field.y>=limit.y+limit.height&&field.y-limit.y-limit.height<18); assert.equal(await input.getAttribute('aria-describedby'),'share-question-limit');};
 await place(); assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
 const go=qa.getByRole('link',{name:'レポート本文へ'}); await go.click(); assert.equal(await page.evaluate(()=>document.activeElement.id),'report-content'); assert.equal(new URL(page.url()).hash,'#'+tok);
 await page.evaluate(()=>window.scrollTo({top:0,behavior:'instant'})); await page.evaluate(()=>document.fonts.ready); if(width===1084||width===390)await page.screenshot({path:path.join(dir,`top-${width}.png`),animations:'disabled'});
-let release; answerGate=new Promise(r=>release=r); await ask(question); await qa.getByRole('button',{name:'回答中…'}).waitFor(); assert.equal(await reset.count(),0); release();answerGate=null;
+let release; answerGate=new Promise(r=>release=r); await ask(question); await qa.getByRole('button',{name:'回答中…'}).waitFor(); assert.equal(await reset.count(),0); if(process.env.RIS_SKIP_EXAMPLES!=='1')assert.equal(await examples.getByRole('button').first().isDisabled(),true); release();answerGate=null;
 await qa.getByRole('table').waitFor(); await page.getByText('今日はあと9回',{exact:true}).waitFor(); await place();
 assert.equal(await form.evaluate(el=>!!(el.compareDocumentPosition(document.querySelector('.share-followup .conversation')) & Node.DOCUMENT_POSITION_FOLLOWING)),true);
 await page.evaluate(()=>window.scrollTo({top:0,behavior:'instant'})); if(width===1084||width===390)await page.screenshot({path:path.join(dir,`answer-${width}.png`),animations:'disabled'});
 await input.fill('残す下書き'); await reset.click(); const confirm=qa.getByRole('button',{name:'リセットする',exact:true}); await confirm.waitFor(); if(width===390){await qa.locator('.share-reset-confirm').scrollIntoViewIfNeeded();await page.screenshot({path:path.join(dir,'reset-390.png'),animations:'disabled'});} assert.equal(await qa.getByRole('table').count(),1); await qa.getByRole('button',{name:'キャンセル',exact:true}).click(); assert.equal(await confirm.count(),0); assert.equal(await qa.getByRole('table').count(),1);
 const beforeReset=traffic.slice(); await reset.click(); await confirm.click(); await qa.getByText('このタブのやり取りをリセットしました。',{exact:true}).waitFor(); assert.equal(await qa.locator('.qa-pair').count(),0); assert.equal(await input.inputValue(),'残す下書き'); assert.equal(await qa.getByText('今日はあと9回',{exact:true}).count(),1); assert.equal((await article.count()),1); assert.deepEqual(traffic,beforeReset); assert.equal(await input.evaluate(el=>document.activeElement===el),true);
 await qa.getByRole('button',{name:/送信/}).click(); await qa.getByText('重点',{exact:true}).waitFor(); await qa.getByText('今日はあと8回',{exact:true}).waitFor(); assert.equal(await qa.locator('.qa-pair').count(),1); assert.deepEqual(questions.map(q=>[q.action,q.question,Object.keys(q).sort()]),[question,'残す下書き'].map(x=>['question',x,['action','question','requestId']])); assert.ok(questions.every(q=>/^[a-f0-9-]{36}$/.test(q.requestId))); assert.equal(new Set(questions.map(q=>q.requestId)).size,2);
-let releaseNext; answerGate=new Promise(r=>releaseNext=r);await ask('送信中の安全性');await qa.getByRole('button',{name:'回答中…'}).waitFor();assert.equal(await reset.isDisabled(),true); releaseNext();answerGate=null;await qa.getByText('要点だけをお伝えします。',{exact:true}).waitFor();await qa.getByText('今日はあと7回',{exact:true}).waitFor();
+let releaseNext; answerGate=new Promise(r=>releaseNext=r);
+if(process.env.RIS_SKIP_EXAMPLES!=='1'){
+  await examples.getByRole('button').last().click(); const chosen=await input.inputValue();
+  assert.equal(questions.length,2); await qa.getByRole('button',{name:/送信/}).click();
+  await qa.getByRole('button',{name:'回答中…'}).waitFor(); assert.equal(questions[2].question,chosen);
+}else await ask('送信中の安全性');
+await qa.getByRole('button',{name:'回答中…'}).waitFor();assert.equal(await reset.isDisabled(),true); releaseNext();answerGate=null;await qa.getByText('要点だけをお伝えします。',{exact:true}).waitFor();await qa.getByText('今日はあと7回',{exact:true}).waitFor();
 failQuestion=true; exhausted=true; await ask('失敗時の下書き'); await qa.getByRole('alert').filter({hasText:'自動では再送しません'}).waitFor(); await qa.getByText('今日はあと0回',{exact:true}).waitFor();
 assert.equal(await input.inputValue(),'失敗時の下書き'); assert.equal(await qa.getByRole('button',{name:/送信/}).isDisabled(),true); assert.equal(traffic.filter(x=>x==='question').length,4);
 const beforeFinalReset=traffic.slice();
@@ -76,9 +113,9 @@ await confirm.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}
 assert.equal(await input.evaluate(el=>el.getBoundingClientRect().bottom<0),true,'test must start with input above viewport');
 await confirm.focus(); await page.keyboard.press('Enter');
 await qa.getByText('このタブのやり取りをリセットしました。',{exact:true}).waitFor();
-await page.waitForFunction(()=>{const el=document.querySelector('.share-followup input'); const r=el.getBoundingClientRect(); return document.activeElement===el && r.top>=0 && r.bottom<=innerHeight;},null,{timeout:2500});
+await page.waitForFunction(()=>{const el=document.querySelector('.share-followup textarea, .share-followup input'); const r=el.getBoundingClientRect(); return document.activeElement===el && r.top>=0 && r.bottom<=innerHeight;},null,{timeout:2500});
 assert.notEqual(await live.evaluate(el=>getComputedStyle(el).display),'none','reset transcript live region stays exposed when empty'); assert.equal(await qa.locator('.qa-pair').count(),0); assert.equal(await input.inputValue(),'失敗時の下書き'); assert.equal(await qa.getByText('今日はあと0回',{exact:true}).count(),1); assert.deepEqual(traffic,beforeFinalReset);
 }
-readOnly=true; const beforeReadOnly=traffic.length; await page.reload(); await unlock(); await article.waitFor(); assert.equal(await qa.count(),0); assert.deepEqual(traffic.slice(beforeReadOnly),['open','GET']);
+readOnly=true; const beforeReadOnly=traffic.length; await page.reload(); await unlock(); await article.waitFor(); assert.equal(await qa.count(),0); assert.equal(await examples.count(),0); assert.deepEqual(traffic.slice(beforeReadOnly),['open','GET']);
 assert.deepEqual(unexpected,[]);assert.deepEqual(errors,[]); console.log('PASS '+mode+' '+width); await ctx.close();}}finally{await browser.close();}}
 main().catch(e=>{console.error(e);process.exitCode=1});

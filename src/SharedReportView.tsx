@@ -77,6 +77,13 @@ export function SharedReportDocument({ data, children }: { data: SharedReport; c
 
 const EXPIRED = '閲覧の有効期限が切れたか、閲覧できなくなりました。パスワードをもう一度入力してください。';
 const VIEW_DURATION = 30 * 60 * 1000;
+const QUESTION_EXAMPLES = [
+  { label: '一番先にやるべきことは？', tail: '店長が今日着手できることを1つに絞り、なぜ優先するのか、根拠と最初の一手を教えてください。' },
+  { label: 'サイトごとの掲載の違いは？', tail: '営業時間・価格・予約条件など、来店判断に影響する違いを、媒体・記載内容・観測日で比較してください。' },
+  { label: 'お客様の評価・不満は？', tail: '口コミやSNSで確認できた、残したい強みと改善したい点を具体例で教えてください。確認件数や調査の限界も示してください。' },
+  { label: '前回から何が変わった？', tail: '改善を確認できた点、残る課題、その後が未確認の点を観測日つきで分けてください。前回資料がなければ明記してください。' },
+  { label: 'どう直して、効果を確かめる？', tail: '主な改善案について、誰が・どこを・どう直すか、完了の確認方法と改善後に見る指標を教えてください。' },
+].map(({ label, tail }) => ({ label, prompt: `${label} ${tail}` }));
 type Access = { grant: string; until: number; report: SharedReport };
 
 function Unavailable() {
@@ -89,18 +96,20 @@ function ReportVisit({ baseUrl, token }: { baseUrl: string; token: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [question, setQuestion] = useState('');
+  const [selectedExamplePrompt, setSelectedExamplePrompt] = useState<string | null>(null);
   const [remaining, setRemaining] = useState<number | 'unknown' | null>(null);
   const [refreshKey, refreshQuota] = useState(0);
   const [answers, setAnswers] = useState<{ question: string; answer: string }[]>([]);
   const [confirmReset, setConfirmReset] = useState(false);
   const [resetNotice, setResetNotice] = useState('');
-  const questionInput = useRef<HTMLInputElement>(null);
+  const questionInput = useRef<HTMLTextAreaElement>(null);
   const resetButton = useRef<HTMLButtonElement>(null);
   const password = useRef<HTMLInputElement>(null);
   const active = useRef<AbortController | null>(null);
   const lock = useCallback((message: string) => {
     active.current?.abort(); active.current = null;
     setBusy(false); setRemaining(null); setAccess(null); setQuestion(''); setAnswers([]); setConfirmReset(false); setResetNotice(''); setError(message);
+    setSelectedExamplePrompt(null);
     document.title = '店舗分析レポート';
   }, []);
   useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
@@ -177,6 +186,7 @@ function ReportVisit({ baseUrl, token }: { baseUrl: string; token: string }) {
         if (!response || typeof response !== 'object' || !('answer' in response) || typeof response.answer !== 'string' || !response.answer.trim()) throw new Error('Invalid answer');
         const answer = response.answer;
         setAnswers(previous => [...previous, { question: text, answer }]); setQuestion('');
+        setSelectedExamplePrompt(null);
       }
     } catch (e) {
       if (!current()) return;
@@ -190,6 +200,15 @@ function ReportVisit({ baseUrl, token }: { baseUrl: string; token: string }) {
       clearTimeout(timeout);
       if (active.current === controller) { active.current = null; setBusy(false); }
     }
+  }
+
+  const canChooseExample = !busy && (!question.trim() || selectedExamplePrompt !== null);
+
+  function chooseExample(prompt: string) {
+    if (!canChooseExample || active.current) return;
+    setQuestion(prompt);
+    setSelectedExamplePrompt(prompt);
+    questionInput.current?.focus();
   }
 
   function resetConversation() {
@@ -232,10 +251,23 @@ function ReportVisit({ baseUrl, token }: { baseUrl: string; token: string }) {
       {remaining === 'unknown' && <button type="button" onClick={() => refreshQuota(v => v+1)}>残り回数を再確認</button>}
     </div>
     <form className="question-form" onSubmit={submit} autoComplete="off">
-      <input ref={questionInput} aria-label="質問" aria-describedby="share-question-limit" placeholder="営業時間や施策を質問…" maxLength={2000} disabled={busy} value={question} onChange={e => setQuestion(e.target.value)}/>
+      <textarea ref={questionInput} rows={question.length > 24 ? 7 : 1} aria-label="質問" aria-describedby="share-question-limit" placeholder="営業時間や施策を質問…" maxLength={2000} disabled={busy} value={question}
+        onInput={() => setSelectedExamplePrompt(null)} onChange={e => setQuestion(e.target.value)} onKeyDown={e => {
+        if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+        e.preventDefault();
+        if (!e.repeat) e.currentTarget.form?.requestSubmit();
+      }}/>
       <button type="submit" disabled={busy || typeof remaining !== 'number' || remaining <= 0 || !question.trim()}>{busy ? '回答中…' : '送信　↗'}</button>
     </form>
     {error && <p role="alert">{error}</p>}
+    <div className="share-question-examples" role="group" aria-labelledby="share-question-examples-title" aria-describedby="share-question-examples-help">
+      <div className="share-examples-heading"><span id="share-question-examples-title">質問例</span>
+        <small id="share-question-examples-help">{!canChooseExample && !busy ? '入力中の質問はそのまま残ります。' : '選んだ例文は入力欄に入ります。送信はされません。'}</small>
+      </div>
+      <ul>{QUESTION_EXAMPLES.map(({ label, prompt }) => <li key={label}>
+        <button type="button" onClick={() => chooseExample(prompt)} disabled={!canChooseExample} data-selected={selectedExamplePrompt === prompt ? 'true' : undefined}>{label}</button>
+      </li>)}</ul>
+    </div>
     <details className="share-qa-help">
       <summary>回答の範囲と質問回数について</summary>
       <p>AIは公開されたレポート本文だけをもとに回答します。質問と回答はこのタブだけに表示されます。個人情報は入力しないでください。</p>
