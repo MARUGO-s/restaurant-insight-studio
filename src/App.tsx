@@ -2,14 +2,14 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { flushSync } from "react-dom";
 import { costExplanation, formatYenEstimate, usdJpyReference } from "./lib/costs";
 import { StoreNameInput, officialStoreUrl, STORE_CATALOG } from "./StoreNameInput";
-import { groupReportsByStore, officialDisplayName, officialDisplayUrl, storeIdentityKey } from "./lib/store-identity";
+import { groupReportsByStore, hermesBranch, reportStoreKey, officialDisplayName, officialDisplayUrl, storeIdentityKey } from "./lib/store-identity";
 import { normalizeMergeSites } from "../supabase/functions/restaurant-analysis/merge-sites";
 import type { FormEvent } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { displayLoginId, loginEmailFromId, supabase } from "./lib/supabase";
 import { CostsTabGate } from "./CostsTabGate";
 import { LoginForm } from "./LoginForm";
-import { MergeDialog } from "./MergeDialog";
+import { MergeDialog, mergeSelectionError, type MergeReport } from "./MergeDialog";
 import { clearRememberedLogin, loadRememberedLogin, offerBrowserPasswordSave, rememberedLoginMatches, saveRememberedLogin } from "./lib/remembered-login";
 import { invoke } from "./lib/api";
 import { IntegratedReport, TextPanel, SourceLinks, SpecialistResearch } from "./ReportView";
@@ -213,7 +213,7 @@ function RunProgress({ run, state, polling, retrying, busy, notice, onRetry, onR
   useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer); }, []);
   const elapsed = Math.max(0, Math.floor((now - new Date(state?.startedAt || run.startedAt).getTime()) / 1000));
   const elapsedLabel = Number.isFinite(elapsed) ? `${Math.floor(elapsed / 60)}分${String(elapsed % 60).padStart(2, "0")}秒` : "確認中";
-  const isMerge = run.kind === "merge" || !!state?.jobs?.some((job) => job.key === "merge_reports");
+  const isMerge = run.kind === "merge" || !!state?.jobs?.some((job) => job.key === "merge_reports" || job.key === "merge_selected_hermes_v1");
   const jobs: AnalysisJob[] = isMerge
     ? (state?.jobs?.length ? state.jobs : [{ key: "merge_reports", label: "レポートの統合", status: "running", attempts: 0, maxAttempts: 4 }])
     : RUN_STAGES.map((stage) => state?.jobs?.find((job) => job.key === stage.key) ?? { ...stage, status: "pending", attempts: 0, maxAttempts: 3 });
@@ -372,7 +372,10 @@ export default function App() {
   }, [page]);
   const owner = session?.user.id, epoch = authEpoch.current;
   const isCurrentCostSession = useCallback(() => !!owner && currentUserId.current === owner && authEpoch.current === epoch, [owner, epoch]);
-  const history = useHermesHistory(session?.user.id, authEpoch.current);
+  const history = useHermesHistory(owner, epoch, mergeOpen);
+  const mergeCandidates = useMemo<MergeReport[]>(() => mergeOpen ? [...reports, ...history.rows.map(issue => ({
+    ...hermesBranch(issue.store_slug, issue.store_name), id: `hermes:${issue.id}`, issue, createdAt: issue.report_date,
+  }))] : [], [mergeOpen, reports, history.rows]);
   const historyOpener = useRef<HTMLButtonElement | null>(null);
   function closeIssue() {
     const opener = historyOpener.current;
@@ -537,6 +540,7 @@ export default function App() {
       if (nextUserId === currentUserId.current) { if (!nextUserId) setLoading(false); return; }
       currentUserId.current = nextUserId;
       const epoch = ++authEpoch.current;
+      setMergeOpen(false); setMergeSelectedIds([]); setConfirmMixedStores(false);
       ++reportRevision.current; reportMutation.current = false; runMutation.current = false;
       setTrashedReports([]); setTrashCount(0); setTrashCursor(null); setTrashLoading(false); setTrashError(""); setBusyReportId(null); setDeleteTarget(null); setReportNotice(null);
       activePoll.current?.controller.abort(); activePoll.current = null;
@@ -640,20 +644,26 @@ export default function App() {
     finally { if (currentUserId.current === userId && authEpoch.current === epoch) setWorking(null); }
   }
   async function startMerge() {
-    const userId = currentUserId.current, epoch = authEpoch.current;
-    if (!userId || working || activeRun || discoveringRun) return;
-    const chosen = reports.filter((report) => mergeSelectedIds.includes(report.id));
-    if (chosen.length < 2) { setErrorTitle("レポートの統合を開始できませんでした"); setError("統合するレポートを2件以上選んでください"); return; }
-    const keys = new Set(chosen.map((report) => storeIdentityKey(report.storeName, report.storeUrl)));
+    const userId = currentUserId.current;
+    if (!mergeOpen || !owner || userId !== owner || authEpoch.current !== epoch || signingOut || working || activeRun || discoveringRun) return;
+    // The queue uses the first input as its destination. Keep ordinary inputs first
+    // and put unverified branches last; never infer their URL from a display name.
+    const chosen = mergeCandidates.filter((report) => mergeSelectedIds.includes(report.id))
+      .sort((a, b) => Number(a.unverifiedHermesSlug !== undefined) - Number(b.unverifiedHermesSlug !== undefined));
+    const selectionError = mergeSelectionError(chosen);
+    if (selectionError) { setErrorTitle("レポートの統合を開始できませんでした"); setError(selectionError); return; }
+    const keys = new Set(chosen.map(reportStoreKey));
     if (keys.size > 1 && !confirmMixedStores) { setErrorTitle("レポートの統合を開始できませんでした"); setError("異なる店舗のレポートが混ざっています。内容を確認し、確認用のチェックを入れてから実行してください。"); return; }
-    const store = officialDisplayName(chosen[0].storeName, chosen[0].storeUrl);
-    const url = officialDisplayUrl(store, chosen[0].storeUrl);
+    const first = chosen[0];
+    const store = officialDisplayName(first.storeName, first.storeUrl ?? "");
+    const url = officialDisplayUrl(store, first.storeUrl ?? "");
+    const hermesReportIds = chosen.flatMap(report => report.issue ? [report.issue.id] : []);
     const selectedSites = normalizeMergeSites(chosen.flatMap((report) => report.selectedSites ?? []), url);
     if (!selectedSites.length && url) selectedSites.push({ id: "official", name: "公式サイト", url });
     setMergeOpen(false);
     setWorking("analysis"); setRunState(null); setRunNotice(""); setError(""); setErrorTitle("レポートの統合を開始できませんでした");
     try {
-      const started = await invoke<{ runId: string }>({ action: "merge_reports", storeName: store, storeUrl: url, groupName: chosen[0].groupName, selectedSites, reportIds: chosen.map((report) => report.id), confirmMixedStores: keys.size > 1 });
+      const started = await invoke<{ runId: string }>({ action: hermesReportIds.length ? "merge_selected_hermes_v1" : "merge_reports", storeName: store, storeUrl: url, groupName: first.groupName ?? null, selectedSites, reportIds: chosen.filter(report => !report.issue).map(report => report.id), ...(hermesReportIds.length ? { hermesReportIds } : {}), confirmMixedStores: keys.size > 1 });
       const run = { runId: started.runId, storeName: store, startedAt: new Date().toISOString(), kind: "merge" as const };
       saveActiveRun(userId, run);
       if (currentUserId.current !== userId || authEpoch.current !== epoch) return;
@@ -743,16 +753,24 @@ export default function App() {
   const checkerCount = useMemo(() => reports.filter((report) => reportKind(report) === "checker").length, [reports]);
   const mergedCount = useMemo(() => reports.filter(isMergedReport).length, [reports]);
   const appCount = reports.length - checkerCount - mergedCount;
-  useEffect(() => {
-    setMergeSelectedIds((ids) => {
-      const live = ids.filter((id) => reports.some((report) => report.id === id));
-      if (live.length >= 2) return live;
-      const preferred = selected ? storeIdentityKey(selected.storeName, selected.storeUrl) : "";
-      const autoGroups = groupReportsByStore(reports.filter((report) => !isMergedReport(report)));
-      const group = autoGroups.find((item) => item.key === preferred && item.reports.length >= 2) ?? autoGroups.find((item) => item.reports.length >= 2);
-      return group ? group.reports.map((report) => report.id) : live;
+  const closeMerge = useCallback(() => setMergeOpen(false), []);
+  function openMerge() {
+    const preferred = selected ? storeIdentityKey(selected.storeName, selected.storeUrl) : "";
+    const groups = groupReportsByStore(reports.filter(report => !isMergedReport(report)));
+    const group = groups.find(g => g.key === preferred && g.reports.length >= 2) ?? groups.find(g => g.reports.length >= 2);
+    setMergeSelectedIds(group?.reports.map(r => r.id) ?? []);
+    setConfirmMixedStores(false); setPage("analysis"); setMergeOpen(true);
+  }
+  function toggleMerge(id: string) {
+    const issue = mergeCandidates.find(report => report.id === id)?.issue;
+    setMergeSelectedIds(ids => {
+      if (ids.includes(id)) return ids.filter(key => key !== id);
+      if (!issue) return [...ids, id];
+      const sameIssue = new Set(mergeCandidates.filter(report => report.issue?.store_slug === issue.store_slug && report.issue.report_date === issue.report_date).map(report => report.id));
+      return [...ids.filter(key => !sameIssue.has(key)), id];
     });
-  }, [reports, selected]);
+    setConfirmMixedStores(false);
+  }
   const missing = [!health.openai && "OpenAI", !health.gemini && "Gemini", !health.xai && "xAI"].filter(Boolean);
   if (!session) return <LoginForm loginId={loginId} password={password} rememberLogin={rememberLogin} hasRememberedLogin={hasRememberedLogin} signingIn={signingIn} error={error} onLoginIdChange={setLoginId} onPasswordChange={setPassword} onRememberChange={changeRememberLogin} onClearRemembered={forgetRememberedLogin} onSubmit={signIn}/>;
   return <div className="app-shell">
@@ -789,7 +807,7 @@ export default function App() {
         </>}
         {!savedRows.length && (reportsKnown || reportFilter === "hermes") && (!includeHermes || (!history.loading && !history.error)) && <p className="muted history-empty">{reportFilter === "all" ? "分析を実行すると、レポートがここに保存されます。" : "この条件のレポートはありません。"}</p>}
       </div>
-      {reports.length >= 2 && <button type="button" className="merge-launch" onClick={() => { setPage("analysis"); setMergeOpen(true); }}>同じ店舗のレポートを統合</button>}
+      {reports.length + history.rows.length >= 2 && <button type="button" className="merge-launch" onClick={openMerge}>同じ店舗のレポートを統合</button>}
       </>}
       <div className="sidebar-bottom"><span className={`local-dot ${missing.length ? "needs-keys" : ""}`} />SUPABASE PRIVATE DATA<br /><small>利用者ごとに分離して保存</small></div>
     </aside>
@@ -880,7 +898,7 @@ export default function App() {
         </section>
       </div>}
     </main>
-      {mergeOpen && <MergeDialog reports={reports} selectedIds={mergeSelectedIds} confirmMixedStores={confirmMixedStores} busy={!!working || !!activeRun || discoveringRun} onToggle={(id) => setMergeSelectedIds((ids) => ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id])} onSelectGroup={setMergeSelectedIds} onConfirmMixedChange={setConfirmMixedStores} onClose={() => setMergeOpen(false)} onStart={() => { void startMerge(); }} />}
+      {mergeOpen && <MergeDialog reports={mergeCandidates} selectedIds={mergeSelectedIds} hermesLoading={history.loading} hermesError={history.error} onRetryHermes={history.retry} confirmMixedStores={confirmMixedStores} busy={!!working || !!activeRun || discoveringRun} onToggle={toggleMerge} onSelectGroup={(ids) => { setMergeSelectedIds(ids); setConfirmMixedStores(false); }} onConfirmMixedChange={setConfirmMixedStores} onClose={closeMerge} onStart={() => { void startMerge(); }} />}
     {deleteTarget && <DeleteReportDialog report={deleteTarget} busy={!!busyReportId} onCancel={() => setDeleteTarget(null)} onConfirm={() => { void changeReport("delete_report", deleteTarget); }}/>}
   </div>;
 }

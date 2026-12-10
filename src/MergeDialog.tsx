@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { groupReportsByStore, storeIdentityKey } from "./lib/store-identity";
+import { groupReportsByStore, reportStoreKey } from "./lib/store-identity";
 
 export type MergeReport = {
   id: string;
@@ -8,7 +8,22 @@ export type MergeReport = {
   source?: string;
   shared?: boolean;
   createdAt: string;
+  groupName?: string | null;
+  selectedSites?: { id: string; name: string; url: string }[];
+  unverifiedHermesSlug?: string;
+  issue?: { id: string; store_slug: string; report_date: string; revision: number };
 };
+
+export function mergeSelectionError(chosen: MergeReport[]) {
+  if (chosen.length < 2 || chosen.length > 8) return "統合するレポートを2件以上、8件以内で選んでください";
+  if (chosen.every(report => report.unverifiedHermesSlug !== undefined)) {
+    return "統合先の支店の公式URLが未確認です。店舗名だけでは紐付けられません。";
+  }
+  if (new Set(chosen.map(report => (report.issue?.id ?? report.id).toLowerCase())).size !== chosen.length) {
+    return "同じIDのレポートを重複して選択できません。片方のチェックを外してください。";
+  }
+  return "";
+}
 
 function isMergedReport(report: { source?: string }) {
   return report.source === "merged";
@@ -26,6 +41,7 @@ function reportKind(report: { source?: string; shared?: boolean }) {
 
 function SourceBadge({ report }: { report: MergeReport }) {
   const kind = reportKind(report);
+  if (report.issue) return <span className="source-badge source-badge-hermes">Hermes</span>;
   const label = kind === "merged" ? "統合版" : kind === "checker" ? "Grok Bot" : "アプリ分析";
   return <span className={`source-badge source-badge-${kind}`}>{label}</span>;
 }
@@ -39,6 +55,9 @@ type MergeDialogProps = {
   selectedIds: string[];
   confirmMixedStores: boolean;
   busy?: boolean;
+  hermesLoading?: boolean;
+  hermesError?: boolean;
+  onRetryHermes?: () => void;
   onToggle: (id: string) => void;
   onSelectGroup: (ids: string[]) => void;
   onConfirmMixedChange: (checked: boolean) => void;
@@ -50,7 +69,7 @@ export function MergeDialog({
   reports,
   selectedIds,
   confirmMixedStores,
-  busy,
+  busy, hermesLoading, hermesError, onRetryHermes,
   onToggle,
   onSelectGroup,
   onConfirmMixedChange,
@@ -73,9 +92,15 @@ export function MergeDialog({
   }, [onClose]);
 
   const groups = groupReportsByStore(reports);
-  const autoGroups = groups.filter((group) => group.reports.filter((report) => !isMergedReport(report)).length >= 2);
+  const newest = new Map<string, number>();
+  const editionKey = (issue: NonNullable<MergeReport["issue"]>) => `${issue.store_slug}:${issue.report_date}`;
+  for (const { issue } of reports) {
+    if (issue) newest.set(editionKey(issue), Math.max(newest.get(editionKey(issue)) ?? 0, issue.revision));
+  }
+  const autoGroups = groups.filter((group) => group.reports.filter((report) => !isMergedReport(report) && !report.issue).length >= 2);
   const chosen = reports.filter((report) => selectedIds.includes(report.id));
-  const mixed = new Set(chosen.map((report) => storeIdentityKey(report.storeName, report.storeUrl ?? ""))).size > 1;
+  const mixed = new Set(chosen.map(reportStoreKey)).size > 1;
+  const selectionError = mergeSelectionError(chosen);
 
   return (
     <div className="merge-dialog-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
@@ -95,17 +120,20 @@ export function MergeDialog({
           </div>
           <button type="button" className="text-button" onClick={onClose}>閉じる</button>
         </header>
-        <p className="form-intro muted">いま開いているタブに関係なく、見えるレポート（自分のアプリ分析と Grok Bot の共有レポート）を突き合わせ、gpt-6.2-astra で1本の「統合版」に作り直します。結果は自分だけが閲覧・質問・削除できます。</p>
-        {!autoGroups.length && (
+        <p className="form-intro muted">いま開いているタブに関係なく、保存したレポートから2〜8件を選べます。統合を実行すると、選んだレポートの本文を外部AI（OpenAI）に送り、統合版を作成します。Hermes原本は1件ずつ選んでください。同じ店舗・同じ号は1つの版だけを選べます。</p>
+        {hermesError ? <p role="alert">Hermesの候補をすべて読み込めませんでした。<button type="button" onClick={onRetryHermes}>再試行</button></p>
+          : hermesLoading && <p role="status">Hermesの候補を読み込み中…</p>}
+        {!autoGroups.length && !reports.some(report => report.issue) && (
           <p className="merge-empty-note" role="status">同じ店舗として自動でまとめられるレポートは見つかりませんでした。下の一覧から任意のレポートを2件以上選ぶと統合できます。</p>
         )}
         {groups.length ? groups.map((group) => (
           <div className="merge-group" key={group.key}>
             <div className="merge-group-head">
               <b>{group.storeName}</b>
+              {group.storeUrl && <small>{group.storeUrl}</small>}
               <span>{group.reports.length}件</span>
-              {group.reports.length >= 2 && (
-                <button type="button" className="text-button" onClick={() => onSelectGroup(group.reports.map((report) => report.id))}>この店舗を選ぶ</button>
+              {group.reports.filter(report => !report.issue).length >= 2 && (
+                <button type="button" className="text-button" onClick={() => onSelectGroup(group.reports.filter(report => !report.issue).map((report) => report.id))}>{group.reports.some(report => report.issue) ? "この店舗を選ぶ（Hermes以外）" : "この店舗を選ぶ"}</button>
               )}
             </div>
             {group.reports.map((report) => {
@@ -115,7 +143,7 @@ export function MergeDialog({
                   <input type="checkbox" checked={checked} onChange={() => onToggle(report.id)} />
                   <span className="merge-option-body">
                     <span className="merge-option-title">{report.storeName}<SourceBadge report={report} /></span>
-                    <small>{dateLabel(report.createdAt)}</small>
+                    <small>{report.issue ? `${report.issue.report_date}号 · 第${report.issue.revision}版${report.issue.revision !== newest.get(editionKey(report.issue)) ? "（旧版）" : ""}` : dateLabel(report.createdAt)}</small>
                   </span>
                 </label>
               );
@@ -128,8 +156,9 @@ export function MergeDialog({
             異なる店舗のレポートを含めて統合することを確認しました
           </label>
         )}
-        <button type="button" className="primary-button" disabled={!!busy || selectedIds.length < 2 || (mixed && !confirmMixedStores)} onClick={onStart}>
-          {`選んだ${selectedIds.length}件を統合する`}
+        {selectionError && chosen.length >= 2 && <p role="status">{selectionError}</p>}
+        <button type="button" className="primary-button" disabled={!!busy || !!selectionError || (mixed && !confirmMixedStores)} onClick={onStart}>
+          {`選んだ${chosen.length}件を統合する`}
         </button>
       </div>
     </div>
