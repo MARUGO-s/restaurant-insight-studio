@@ -10,7 +10,7 @@ const api = 'https://weekly-fixture.invalid';
 const entry = '/restaurant-insight-studio/';
 const owner = '00000000-0000-4000-8000-000000000001';
 const other = '00000000-0000-4000-8000-000000000002';
-const baseline = process.argv.includes('--before');
+const baseline = process.argv.includes('--before') ? '3ec8901bc77d474cac3bbecccb1171614615a8f7' : process.argv.includes('--merge-baseline') ? '14cd653' : null;
 const evidence = process.env.HERMES_UI_EVIDENCE || (process.env.HERMES_HOME && path.join(process.env.HERMES_HOME, 'cache/scratch/ris-hermes-ui-evidence'));
 const row = (i, name, date, revision) => ({ id:`10000000-0000-4000-8000-${String(i).padStart(12,'0')}`, store_slug:name === 'サンプル食堂' ? 'shokudo' : 'cafe', store_name:name, report_date:date, revision });
 const rows = [row(1,'サンプル食堂','2026-11-30',2),row(2,'サンプル食堂','2026-11-30',1),row(3,'見本カフェ','2026-11-29',1), ...Array.from({length:24}, (_,i)=>row(i+4,'サンプル食堂',`2026-10-${String(28-i).padStart(2,'0')}`,1))];
@@ -27,7 +27,7 @@ async function assets() {
   const plugins=baseline?[{name:'baseline-source',setup(build){
     build.onLoad({filter:/[/\\]src[/\\]/},({path:file})=>{
       if(!file.startsWith(path.join(root,'src')+path.sep)) return;
-      const contents=require('node:child_process').execFileSync('git',['show',`3ec8901bc77d474cac3bbecccb1171614615a8f7:${path.relative(root,file)}`],{cwd:root,encoding:'utf8'});
+      const contents=require('node:child_process').execFileSync('git',['show',`${baseline}:${path.relative(root,file)}`],{cwd:root,encoding:'utf8'});
       return {contents,loader:path.extname(file).slice(1)};
     });
   }}]:[];
@@ -58,7 +58,7 @@ async function fixture(browser,bundle,{id=owner,width=1366,height=900,reports=[]
       if(u.pathname==='/auth/v1/logout' && req.method()==='POST') return json({});
       if(u.pathname==='/functions/v1/restaurant-analysis') {
         const results={list:{reports:auth.user.id===owner?reports:[]},costs:{costs:[]},active_run:{run:null},list_trash:{reports:[],total:0,nextCursor:null},health:{configured:{openai:true,gemini:true,xai:true}}};
-        const action=req.postDataJSON(); if(listFailure && action.action==='list') return json({error:'fixture unavailable'},503); assert.deepEqual(Object.keys(action),['action']); assert.ok(Object.hasOwn(results,action.action),'unexpected Edge action'); return json(results[action.action]);
+        const action=req.postDataJSON(); if(state.merge && ['merge_reports','merge_selected_hermes_v1'].includes(action.action)) { assert.equal(action.action,action.hermesReportIds?.length?'merge_selected_hermes_v1':'merge_reports'); state.merge(action,auth.user.id); return json({error:'Fixture: stopped before generation'},400); } if(listFailure && action.action==='list') return json({error:'fixture unavailable'},503); assert.deepEqual(Object.keys(action),['action']); assert.ok(Object.hasOwn(results,action.action),'unexpected Edge action'); return json(results[action.action]);
       }
       assert.equal(u.pathname,'/rest/v1/restaurant_insight_hermes_reports'); assert.equal(req.method(),'GET'); assert.equal(q.get('owner_id'),'eq.'+auth.user.id);
       queries.push(Object.fromEntries(q));
@@ -100,7 +100,7 @@ async function relocationCheck(browser,bundle,before=false) {
     await p.getByRole('button',{name:'Hermesをさらに読み込む'}).click();await history.filter({hasText:'2026-10-05'}).waitFor();assert.equal(await history.count(),30);assert.match(await history.last().innerText(),/統合版/);
     for(const [label,badge] of [['Grok Bot','Grok Bot'],['アプリ','アプリ分析'],['統合版','統合版']]) {await filters.getByRole('tab',{name:label+' 1',exact:true}).click();assert.deepEqual(await history.locator('.source-badge').allTextContents(),[badge]);await history.locator('.history-item').click();assert.equal(await p.locator('iframe').count(),0);}
     await filters.getByRole('tab',{name:'Hermes 27'}).click();assert.equal(await history.count(),27);assert.equal(await history.getByRole('button',{name:/ゴミ箱/}).count(),0);await captureFilter(p,width,'after-hermes');
-    await p.getByRole('button',{name:'同じ店舗のレポートを統合'}).click();assert.doesNotMatch(await p.getByRole('dialog').innerText(),/Hermes|サンプル食堂/);
+    await p.getByRole('button',{name:'同じ店舗のレポートを統合'}).click();assert.match(await p.getByRole('dialog').innerText(),/サンプル食堂/);assert.equal(await p.getByRole('dialog').locator('.merge-option').filter({hasText:'Hermes'}).locator('input:checked').count(),0);
   }
   await f.end();
  }
@@ -198,8 +198,88 @@ async function accessCheck(browser,bundle) {
   await switchUser(p,0);await list.waitFor();pendingBody.release();await p.waitForLoadState('networkidle');assert.equal(await p.locator('iframe').count(),0);
   assert.deepEqual(f.queries.filter(q=>q.owner_id==='eq.'+other).map(q=>q.select),[meta,meta]);await f.end();
 }
+async function visibleSourceCheck(browser,bundle) {
+  const issue={...row(910,'マルゴエス / MARUGO S','2026-12-10',1),store_slug:'marugo-s'};
+  const f=await fixture(browser,bundle,{reports:ordinary,handle:()=>({body:[issue]})}),p=f.page;
+  await p.getByRole('tab',{name:'Hermes 1',exact:true}).waitFor();await p.getByRole('tab',{name:'アプリ 1',exact:true}).click();
+  await p.getByRole('button',{name:'同じ店舗のレポートを統合',exact:true}).click();const d=p.getByRole('dialog');
+  if(baseline) await d.screenshot({path:path.join(evidence,'before-merge-issue-missing.png')});
+  assert.equal(await d.locator('.merge-option').filter({hasText:issue.store_name}).filter({hasText:'2026-12-10'}).count(),1,'saved 12/10 MARUGO S issue must also appear in the existing dialog');await f.end();
+}
+async function mergeCheck(browser,bundle) {
+  await visibleSourceCheck(browser,bundle);
+  const sName='マルゴエス / MARUGO S', yName='マルゴ四谷 / MARUGO YOTSUYA';
+  const issue=(n,slug,name,date,rev=1)=>({...row(n,name,date,rev),store_slug:slug});
+  const archive=[issue(61,'marugo-s',sName,'2026-12-10',2),issue(62,'marugo-s',sName,'2026-12-10'),
+    issue(63,'marugo-yotsuya',yName,'2026-12-09'),issue(64,'new-branch','マルゴエス','2026-12-08'),
+    issue(104,'new-branch','マルゴエス','2026-12-07'),issue(101,'marugo-shinjuku','MARUGO 新宿三丁目 1号店','2026-12-07'),issue(102,'sushi-koruri','鮨こるり / SUSHI KORURI','2026-12-06'),
+    issue(103,'bistro-cavacava','BISTRO CAVA CAVA（ビストロ サヴァサヴァ）','2026-12-05'),
+    ...Array.from({length:18},(_,i)=>issue(65+i,'marugo-s',sName,`2026-11-${String(30-i).padStart(2,'0')}`))];
+  const normal={...ordinary[0],id:archive[1].id,storeName:'マルゴエス',storeUrl:'https://marugo-s.com/s/'};
+  const f=await fixture(browser,bundle,{reports:[normal],handle:(q,id)=>{
+    assert.equal(q.get('select'),meta,'never fetch source bodies in the chooser');
+    const result=id===owner?archive:[];const offset=Number(q.get('offset'));
+    return {body:result.slice(offset,offset+Number(q.get('limit'))),headers:{'content-range':`*/${result.length}`,'access-control-expose-headers':'Content-Range'}};
+  }}), p=f.page, calls=[];
+  f.state.merge=(payload,id)=>{assert.equal(id,owner);calls.push(payload);};
+  const launch=p.getByRole('button',{name:'同じ店舗のレポートを統合',exact:true});
+  const app=p.getByRole('tab',{name:'アプリ 1',exact:true}); await app.click(); await p.getByRole('tab',{name:`Hermes ${archive.length}`,exact:true}).waitFor();
+  const d=p.getByRole('dialog'); const opt=(...words)=>words.reduce((l,s)=>l.filter({hasText:s}),d.locator('.merge-option')).getByRole('checkbox');
+  const start=d.getByRole('button',{name:/選んだ.*件を統合する/});
+  assert.equal(await launch.count(),1,'one ordinary + owner Hermes must open the chooser from a non-Hermes filter'); await launch.click();
+  await opt('2026-11-13').waitFor(); assert.equal(await d.locator('.source-badge-hermes').count(),archive.length);
+  assert.equal(await d.locator('input:checked').count(),0); assert.match(await d.innerText(),/選んだ.*本文.*AI|選択した.*本文.*AI/);
+  // Scope the parent group from the ordinary option (the two tables intentionally share a UUID).
+  const group=opt('アプリ分析').locator('xpath=ancestor::div[contains(@class,"merge-group")][1]');
+  assert.match(await group.innerText(),/2026-12-10/);assert.doesNotMatch(await group.innerText(),/2026-12-09|2026-12-08/);
+  assert.match(await opt('2026-12-10','第1版').locator('..').innerText(),/旧版/);
+  for (const [date,name] of [['2026-12-09','マルゴ 四谷'],['2026-12-08','支店未照合: new-branch'],['新宿三丁目','マルゴ'],['2026-12-06','こるり'],['2026-12-05','サヴァサヴァ']]) {
+    const header=opt(date).locator('xpath=ancestor::div[contains(@class,"merge-group")][1]').locator('.merge-group-head'); assert.ok((await header.innerText()).includes(name));
+  }
+  await opt('アプリ分析').check();await opt('2026-12-10','第1版').check();assert.equal(await start.isEnabled(),false,'duplicate UUID across source tables cannot be submitted');await opt('2026-12-10','第2版').check();
+  assert.equal(await opt('2026-12-10','第1版').isChecked(),false);assert.equal(await d.locator('input:checked').count(),2);
+  assert.equal(await start.isEnabled(),true);await d.screenshot({path:path.join(evidence,'merge-12-10-sample.png')});
+  await start.click();await p.getByText('Fixture: stopped before generation',{exact:false}).first().waitFor();
+  assert.equal(calls.length,1);assert.deepEqual(calls[0].reportIds,[normal.id]);assert.deepEqual(calls[0].hermesReportIds,[archive[0].id]);assert.equal(calls[0].confirmMixedStores,false);assert.equal(calls[0].storeUrl,normal.storeUrl);
+  await launch.click();assert.equal(await d.locator('.merge-option input:checked').count(),0);
+  await opt('2026-12-10','第2版').check();assert.equal(await start.isEnabled(),false);await opt('2026-12-09').check();assert.equal(await start.isEnabled(),false);
+  await d.getByRole('checkbox',{name:/異なる店舗/}).check();await start.click();await p.waitForLoadState('networkidle');assert.equal(calls.length,2);assert.deepEqual(calls[1].reportIds,[]);assert.deepEqual(calls[1].hermesReportIds,[archive[0].id,archive[2].id]);assert.equal(calls[1].confirmMixedStores,true);
+  await launch.click();await opt('2026-12-10','第2版').check();await switchUser(p,1);await p.getByRole('tab',{name:'Hermes 0',exact:true}).waitFor().catch(async e=>{console.error(await p.locator('.history-filters').allTextContents(),f.failures,f.queries);throw e;});assert.equal(await d.count(),0);assert.equal(await launch.count(),0);
+  await switchUser(p,0);await launch.click();assert.equal(await d.locator('input:checked').count(),0);assert.equal(calls.length,2);
+  for(let day=30;day>=22;day--) await opt(`2026-11-${day}`).check();
+  assert.equal(await start.isEnabled(),false);await opt('2026-11-22').uncheck();assert.equal(await start.isEnabled(),true);await d.getByRole('button',{name:'閉じる'}).click();await launch.click();
+  await opt('2026-12-08').check();await opt('2026-12-07','マルゴエス').check();assert.equal(await start.isEnabled(),false,'unknown-only pair must never be assigned by name');assert.match(await d.innerText(),/公式URL/);
+  await opt('2026-12-07','マルゴエス').uncheck();await opt('新宿三丁目').check();await d.getByRole('checkbox',{name:/異なる店舗/}).check();await start.click();await p.waitForLoadState('networkidle');
+  assert.deepEqual(calls[2].hermesReportIds,[archive.find(r=>r.store_slug==='marugo-shinjuku').id,archive[3].id]);assert.equal(calls[2].storeUrl,'https://bar-maru5.com/');await f.end();
+  const second={...normal,id:row(200,'test','2026-12-01',1).id,source:'gourmet_checker'};
+  const ordinaryOnly=await fixture(browser,bundle,{reports:[normal,second],handle:()=>({body:[archive[0]]})}), op=ordinaryOnly.page, received=[];
+  ordinaryOnly.state.merge=body=>received.push(body);
+  await op.getByRole('tab',{name:'Hermes 1',exact:true}).click();await op.getByRole('button',{name:'同じ店舗のレポートを統合',exact:true}).click();
+  const dialog=op.getByRole('dialog');await dialog.getByRole('button',{name:'この店舗を選ぶ（Hermes以外）',exact:true}).click();assert.equal(await dialog.locator('.merge-option').filter({hasText:'Hermes'}).getByRole('checkbox').isChecked(),false);
+  await dialog.getByRole('button',{name:'選んだ2件を統合する'}).click();await op.waitForLoadState('networkidle');assert.equal(received.length,1);
+  assert.deepEqual(received[0].reportIds,[normal.id,second.id]);assert.ok(!('hermesReportIds' in received[0]));await ordinaryOnly.end();
+  const conflictUrl='https://marugo-s.com/another-branch/';
+  const sameName=await fixture(browser,bundle,{reports:[{...normal,id:row(290,'test','2026-12-01',1).id,storeName:'マルゴ 四谷',storeUrl:conflictUrl}],handle:()=>({body:[archive[2]]})});
+  const cp=sameName.page, cd=cp.getByRole('dialog'), submitted=[];sameName.state.merge=body=>submitted.push(body);
+  await cp.getByRole('tab',{name:'Hermes 1',exact:true}).waitFor();await cp.getByRole('button',{name:'同じ店舗のレポートを統合',exact:true}).click();
+  for(const option of await cd.locator('.merge-option input').all()) await option.check();
+  const submit=cd.getByRole('button',{name:'選んだ2件を統合する'});
+  assert.equal(await cd.locator('.merge-group').count(),2);assert.equal(await submit.isEnabled(),false);assert.deepEqual(submitted,[]);
+  assert.ok((await cd.innerText()).includes(conflictUrl));await cd.getByRole('checkbox',{name:/異なる店舗/}).check();await submit.click();await cp.waitForLoadState('networkidle');
+  assert.equal(submitted.length,1);assert.equal(submitted[0].confirmMixedStores,true);assert.equal(submitted[0].storeUrl,conflictUrl);await sameName.end();
+  const started=deferred(), release=deferred();
+  const inflight=await fixture(browser,bundle,{reports:[normal],handle:async(q,id)=>{
+    if(id!==owner) return {body:[]};
+    const offset=Number(q.get('offset')); if(offset){started.release();await release.promise;}
+    return {body:archive.slice(offset,offset+Number(q.get('limit')))};
+  }});
+  const sp=inflight.page;await sp.getByRole('button',{name:'同じ店舗のレポートを統合',exact:true}).click();await started.promise;
+  await switchUser(sp,1);await sp.getByRole('tab',{name:'Hermes 0',exact:true}).waitFor();release.release();await sp.waitForLoadState('networkidle');
+  assert.equal(await sp.getByRole('dialog').count(),0);assert.equal(await sp.getByText(sName,{exact:true}).count(),0);await inflight.end();
+  console.log('PASS all archive pages, exact branches/unknown slug, older revision replacement, duplicate UUID rejection, combined 2–8 limits, AI notice, mixed confirmation, legacy payload and account reset');
+}
 (async()=>{
   assert.ok(evidence,'Set HERMES_HOME or HERMES_UI_EVIDENCE');fs.mkdirSync(evidence,{recursive:true}); const bundle=await assets();
   const browser=await chromium.launch({headless:true,...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{channel:'chrome'}),args:['--disable-background-networking']});
-  try { if(process.argv.includes('--before')) {await relocationCheck(browser,bundle,true);return;} await unknownCounts(browser,bundle); await relocationCheck(browser,bundle); console.log('PASS fifth filter, exact and unknown totals, ordinary categories, mixed-list ordering and no Hermes merge/trash actions'); await accessCheck(browser,bundle); console.log('PASS guest, empty account, list/body retries, auth switch, logout and late responses'); await listCheck(browser,bundle); console.log('PASS metadata pagination, store grouping, versions and unchanged draft'); for(const [width,height] of [[1366,900],[390,844]]) {await readerCheck(browser,bundle,width,height);console.log('PASS isolated 20-section reader, charts, sources and screenshots at',width);} } finally {await browser.close();}
+  try { if(process.argv.includes('--merge') || process.argv.includes('--merge-baseline')) { await mergeCheck(browser,bundle); return; } if(process.argv.includes('--before')) {await relocationCheck(browser,bundle,true);return;} await mergeCheck(browser,bundle); await unknownCounts(browser,bundle); await relocationCheck(browser,bundle); console.log('PASS fifth filter, exact and unknown totals, ordinary categories, mixed-list ordering, explicit-only Hermes merge and unchanged trash exclusions'); await accessCheck(browser,bundle); console.log('PASS guest, empty account, list/body retries, auth switch, logout and late responses'); await listCheck(browser,bundle); console.log('PASS metadata pagination, store grouping, versions and unchanged draft'); for(const [width,height] of [[1366,900],[390,844]]) {await readerCheck(browser,bundle,width,height);console.log('PASS isolated 20-section reader, charts, sources and screenshots at',width);} } finally {await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1});

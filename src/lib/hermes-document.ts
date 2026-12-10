@@ -1,3 +1,4 @@
+import { publicSource } from '../../supabase/functions/_shared/hermes-public-source';
 // Parse only in template contents (an inert document), never in the live app DOM.
 // Rebuild a small passive vocabulary instead of serializing the original nodes.
 const words = (s: string) => new Set(s.split(/\s+/));
@@ -30,21 +31,7 @@ function stylesheet(css: string) {
 const readerStyle = `*{box-sizing:border-box}html{color-scheme:light;background:#fff}body{max-width:64rem;margin:auto;padding:clamp(16px,4vw,42px);font:15px/1.8 system-ui,sans-serif;color:#293a30;overflow-wrap:anywhere}header{margin-bottom:1em}h1,h2,h3{line-height:1.45}h1{font-size:clamp(22px,4vw,32px)}h2{font-size:1.35em;border-bottom:1px solid #d7e3d6;padding-bottom:.35em}nav{padding:.7em 1em;background:#f0f5ef}a{color:#355e41}section{margin:1.6em 0}table{border-collapse:collapse;display:block;max-width:100%;overflow-x:auto}th,td{border:1px solid #d3dcd2;padding:.5em .9em}th{background:#eef3ed}pre{overflow-x:auto}img,svg{max-width:100%;height:auto}`;
 // Keep ordinary HTTPS articles and the bounded, public list/map filters used by the importer.
 // Never turn arbitrary query values or user/report identifiers into outbound navigation.
-const publicFilters: Record<string, string[]> = { mode: ['owner','user'], rvw_part: ['all'], lang: ['ja'], hl: ['ja'], sby: ['D'], srt: ['create','visit'], meal_period: ['dinner','lunch'] };
-function publicSource(href: string, privateIds: string[]) {
-  try {
-    if (!/^https:\/\//i.test(href) || href.length > 2000) return null;
-    const url = new URL(href), decoded = decodeURIComponent(href);
-    if (url.username || url.password || url.port || url.hash || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(url.hostname) || /\.(local|localhost|internal|lan|home)$/i.test(url.hostname)) return null;
-    if (/[\x00-\x20\x7f\\<>"@]|%[0-9a-f]{2}/i.test(decoded) || privateIds.some(id => decoded.toLowerCase().includes(id.toLowerCase()))) return null;
-    if (/(?:\/auth\/|login|oauth|token|signature|password|invite|\/share\/|\/redirect|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i.test(decoded)) return null;
-    for (const [key, value] of url.searchParams) {
-      if (/^(PG|lc|smp|use_type|type|cid|id)$/.test(key) && /^\d{1,21}$/.test(value)) continue;
-      if (!Object.hasOwn(publicFilters, key) || !publicFilters[key].includes(value)) return null;
-    }
-    return url;
-  } catch { return null; }
-}
+
 const csp = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 export function prepareHermesDocument(html: string, privateIds: string[]) {
   const input = document.createElement('template'); input.innerHTML = html;

@@ -10,8 +10,8 @@ function initial(scope: string) {
     offset: 0, attempt: 0, more: false, loading: true, error: false };
 }
 
-// Distinct from ordinary analysis reports: never pass this data to merge, trash or AI.
-export function useHermesHistory(ownerId: string | undefined, epoch: number) {
+// Fetch owner-scoped metadata only. The merge picker sends explicit source IDs, not bodies.
+export function useHermesHistory(ownerId: string | undefined, epoch: number, loadAll = false) {
   const scope = `${ownerId ?? "guest"}:${epoch}`;
   const [state, setState] = useState(() => initial(scope));
   // Discard even a same-user previous login before rendering private titles/counts.
@@ -42,6 +42,11 @@ export function useHermesHistory(ownerId: string | undefined, epoch: number) {
     void load(ownerId);
     return () => abort.abort();
   }, [ownerId, scope, offset, attempt]);
+  useEffect(() => {
+    if (!loadAll || state.loading || state.error || !state.more) return;
+    setState(old => old.scope === scope && !old.loading && old.more && !old.error
+      ? { ...old, loading: true, offset: old.offset + PAGE_SIZE } : old);
+  }, [loadAll, scope, state.loading, state.error, state.more]);
   return { ...state,
     select: (selected: Issue | null) => setState(old => ({ ...old, selected })),
     retry: () => setState(old => ({ ...old, loading: true, error: false, attempt: old.attempt + 1 })),

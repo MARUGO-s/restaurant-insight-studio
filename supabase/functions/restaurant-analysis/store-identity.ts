@@ -62,7 +62,8 @@ function catalogByName(name: string) {
 }
 
 export function officialStoreIdentity(name: string, url = "") {
-  return catalogByUrl(url) ?? catalogByName(name);
+  // A supplied path is branch evidence, not a hint a name alias can overwrite.
+  return url.trim() ? catalogByUrl(url) : catalogByName(name);
 }
 
 /** Stable key used to group reports for the same restaurant. */

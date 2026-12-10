@@ -1,7 +1,21 @@
 import storeCatalog from "../../supabase/functions/restaurant-analysis/store-catalog.json";
 
 type CatalogStore = { name: string; url: string };
-type NamedStore = { storeName: string; storeUrl?: string | null };
+type NamedStore = { storeName: string; storeUrl?: string | null; unverifiedHermesSlug?: string };
+
+// Match the importer’s exact branch paths; a hostname alone cannot distinguish 四谷 and エス.
+const hermesOfficialUrls = new Map([
+  ["marugo-yotsuya", "https://marugo-s.com/yotsuya/"], ["marugo-s", "https://marugo-s.com/s/"],
+  ["marugo-shinjuku", "https://bar-maru5.com/"], ["sushi-koruri", "https://sushi-koruri.com/"],
+  ["bistro-cavacava", "https://www.bistro-cavacava.com/"],
+]);
+export function hermesBranch(slug: string, name: string): NamedStore {
+  const url = hermesOfficialUrls.get(slug);
+  return url ? { storeName: name, storeUrl: url } : { storeName: name, storeUrl: "", unverifiedHermesSlug: slug };
+}
+export function reportStoreKey(report: NamedStore) {
+  return report.unverifiedHermesSlug !== undefined ? `hermes:${report.unverifiedHermesSlug}` : storeIdentityKey(report.storeName, report.storeUrl ?? "");
+}
 
 const CATALOG = storeCatalog as CatalogStore[];
 
@@ -62,7 +76,8 @@ function catalogByName(name: string) {
 }
 
 export function officialStoreIdentity(name: string, url = "") {
-  return catalogByUrl(url) ?? catalogByName(name);
+  // A supplied path is branch evidence, not a hint a name alias can overwrite.
+  return url.trim() ? catalogByUrl(url) : catalogByName(name);
 }
 
 export function storeIdentityKey(name: string, url = "") {
@@ -85,14 +100,14 @@ export function officialDisplayUrl(name: string, url = "") {
 export function groupReportsByStore<T extends NamedStore>(reports: T[]) {
   const groups = new Map<string, { key: string; storeName: string; storeUrl: string; reports: T[] }>();
   for (const report of reports) {
-    const key = storeIdentityKey(report.storeName, report.storeUrl ?? "");
+    const key = reportStoreKey(report);
     const existing = groups.get(key);
     if (existing) existing.reports.push(report);
     else {
       groups.set(key, {
         key,
-        storeName: officialDisplayName(report.storeName, report.storeUrl ?? ""),
-        storeUrl: officialDisplayUrl(report.storeName, report.storeUrl ?? ""),
+        storeName: report.unverifiedHermesSlug !== undefined ? `${report.storeName}（支店未照合: ${report.unverifiedHermesSlug}）` : officialDisplayName(report.storeName, report.storeUrl ?? ""),
+        storeUrl: report.unverifiedHermesSlug !== undefined ? "" : officialDisplayUrl(report.storeName, report.storeUrl ?? ""),
         reports: [report],
       });
     }
