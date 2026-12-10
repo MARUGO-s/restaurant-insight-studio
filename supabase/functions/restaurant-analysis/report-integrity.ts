@@ -80,30 +80,44 @@ export function validateReportIntegrity(report: Record<string, any>, agents: Rev
     || new Set(ids).size !== ids.length || new Set(productReviews.map(r => r?.id)).size !== ids.length
     || productReviews.some(r => !ids.includes(r?.id))) throw new Error("productReviews: 元商品全件と一意に対応する審査が必要です");
   const fields = ["name", "price", "conditions", "site", "source"] as const;
+  const productIssues: string[] = [];
   const productInventory = originalProductInventory.map(item => {
     const review = productReviews.find(r => r.id === item.id);
-    if (!object(review) || !["confirmed", "corrected", "unverified", "rejected"].includes(review.status)
-      || !nonempty(review.reason) || !validSources(review.sources)
-      || (review.status !== "corrected" && review.corrected !== undefined)) throw new Error("productReviews: 採否・理由・出典・訂正の指定が不正です");
+    const path = `productReviews[${item.id}]`;
+    if (!object(review)) {
+      productIssues.push(`${path}: 審査オブジェクトが必要です`);
+      return { ...item, reviewStatus: "unverified", reviewReason: "" };
+    }
+    const statusValid = ["confirmed", "corrected", "unverified", "rejected"].includes(review.status);
+    if (!statusValid) productIssues.push(`${path}.status: confirmed/corrected/unverified/rejectedを指定してください`);
+    if (!nonempty(review.reason)) productIssues.push(`${path}.reason: 具体的な審査理由が必要です`);
+    if (!validSources(review.sources)) productIssues.push(`${path}.sources: 取得済みの追跡可能なURL配列が必要です`);
+    if (statusValid && review.status !== "corrected" && review.corrected !== undefined && review.corrected !== null) {
+      productIssues.push(`${path}.corrected: status=${review.status}にはcorrectedを指定できません`);
+    }
     let display = { ...item };
+    let correctedValid = true;
     if (review.status === "corrected") {
       if (!object(review.corrected) || !fields.every(field => nonempty(review.corrected[field]))) {
-        throw new Error("productReviews: 訂正後の商品名・価格・条件・媒体・URLをすべて指定してください");
+        correctedValid = false;
+        productIssues.push(`${path}.corrected: 訂正後の商品名・価格・条件・媒体・URLをすべて指定してください`);
+      } else {
+        display = { id: item.id, name: review.corrected.name, price: review.corrected.price,
+          conditions: review.corrected.conditions, site: review.corrected.site, source: review.corrected.source };
       }
-      display = { id: item.id, name: review.corrected.name, price: review.corrected.price,
-        conditions: review.corrected.conditions, site: review.corrected.site, source: review.corrected.source };
     }
-    if (["confirmed", "corrected"].includes(review.status)
-      && (!validSources([display.source]) || !review.sources.includes(display.source))) {
-      throw new Error("productReviews: 採用・訂正商品の出典は取得済みURLを審査根拠に含めてください");
-    }
-    if (["confirmed", "corrected"].includes(review.status)) {
-      const host = new URL(display.source).hostname.toLowerCase();
-      if ((host === "gorp.jp" || host.endsWith(".gorp.jp")) && /google\s*(?:マップ|maps)|グーグル\s*マップ/i.test(display.site)) {
-        throw new Error("productReviews: gorp.jpをGoogle マップ媒体として採用できません。媒体名を訂正または採用を保留してください");
+    if (["confirmed", "corrected"].includes(review.status) && correctedValid) {
+      if (!validSources([display.source]) || !Array.isArray(review.sources) || !review.sources.includes(display.source)) {
+        productIssues.push(`${path}.sources: 採用・訂正商品の出典は取得済みURLを審査根拠に含めてください`);
+      } else {
+        const host = new URL(display.source).hostname.toLowerCase();
+        if ((host === "gorp.jp" || host.endsWith(".gorp.jp")) && /google\s*(?:マップ|maps)|グーグル\s*マップ/i.test(display.site)) {
+          productIssues.push(`${path}: gorp.jpをGoogle マップ媒体として採用できません。媒体名を訂正または採用を保留してください`);
+        }
       }
     }
     return { ...display, reviewStatus: review.status, reviewReason: review.reason };
   });
+  if (productIssues.length) throw new Error(productIssues.join("\n"));
   return { productInventory, originalProductInventory };
 }

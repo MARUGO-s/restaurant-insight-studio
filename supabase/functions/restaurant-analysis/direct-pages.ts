@@ -26,6 +26,7 @@ const COURSE_DETAIL_BROWSER_MIN_MS = 5_000;
 // Preserve 300s for Gemini and 10s for DB operations within the 360s job lease.
 const PAGE_COLLECTION_BUDGET_MS = 50_000;
 const MAX_COURSE_DETAIL_CHECKS = 5;
+const MAX_SYNTHESIS_COURSE_DETAIL_CHECKS = 15;
 const monotonicNow = globalThis.performance?.now?.bind(globalThis.performance);
 const wallClockOrigin = Date.now() - (monotonicNow?.() ?? 0);
 const browserTiming: BrowserTiming = {
@@ -422,7 +423,7 @@ export async function verifyTabelogCourseSources(sources: string[], saved: Direc
     const detail = tabelogCourseDetail(httpsUrl(source));
     if (!detail || !parents.has(detail[1])) continue;
     if (!requests.has(detail[0])) {
-      if (requests.size >= MAX_COURSE_DETAIL_CHECKS) continue;
+      if (requests.size >= MAX_SYNTHESIS_COURSE_DETAIL_CHECKS) continue;
       requests.set(detail[0], new Set());
     }
     requests.get(detail[0])!.add(source);

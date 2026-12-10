@@ -173,6 +173,27 @@ Deno.test("product review IDs are total and unique; corrections and accepted sou
   await assert.rejects(() => finish(report, agents), /productReviews/);
 });
 
+Deno.test("productReviews tolerates null corrected for non-corrected statuses and reports field-level diagnostics", async () => {
+  const { report, agents } = inventoryCase();
+  report.productReviews[1].corrected = null;
+  report.productReviews[2].corrected = null;
+  report.productReviews[3].corrected = null;
+  const saved = JSON.parse((await finish(report, agents)).report_row.report);
+  assert.deepEqual(saved.productInventory.map((m: any) => m.reviewStatus), ["corrected", "confirmed", "unverified", "rejected"]);
+
+  const nonNullCase = inventoryCase();
+  nonNullCase.report.productReviews[1].corrected = {};
+  await assert.rejects(() => finish(nonNullCase.report, nonNullCase.agents), /productReviews\[M2\]\.corrected/);
+
+  const badSourceCase = inventoryCase();
+  badSourceCase.report.productReviews[1].sources = ["https://invented.test/unobserved"];
+  await assert.rejects(() => finish(badSourceCase.report, badSourceCase.agents), /productReviews\[M2\]\.sources/);
+
+  const badStatusCase = inventoryCase();
+  badStatusCase.report.productReviews[2].status = "invalid";
+  await assert.rejects(() => finish(badStatusCase.report, badStatusCase.agents), /productReviews\[M3\]\.status/);
+});
+
 Deno.test("known gorp URL cannot be accepted as Google Maps merely by marking a product confirmed", async () => {
   for (const status of ["confirmed", "corrected"]) {
     const { report, agents } = inventoryCase();

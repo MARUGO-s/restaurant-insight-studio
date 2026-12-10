@@ -375,6 +375,19 @@ Deno.test("course detail browser fallback verifies the same page and captures it
   }
 });
 
+Deno.test("synthesis course detail verification checks up to fifteen distinct same-store links", async () => {
+  const saved = [{ kind: "tabelog-courses" as const, status: "retrieved" as const, url: courseUrl,
+    retrievedAt: "2026-11-20T00:00:00Z", text: displayedCourse }];
+  const urls = Array.from({ length: 16 }, (_, index) => `${courseUrl}${index + 1}`);
+  const handlers = Object.fromEntries(urls.map((url) => [url, () => courseDetailPage(url)]));
+  const direct = directFetch(handlers);
+  const pages = await verifyTabelogCourseSources(urls, saved, undefined, direct.get);
+  assert.equal(direct.calls.length, 15);
+  assert.deepEqual(direct.calls, urls.slice(0, 15));
+  assert.equal(pages.length, 15);
+  assert.deepEqual(pages.map((page) => page.requestedUrl), urls.slice(0, 15));
+});
+
 Deno.test("a storefront response failure keeps the course text and a challenge page contributes no evidence", async () => {
   const { get } = directFetch({
     [officialUrl]: () => htmlResponse("<main>営業時間と貸切の詳細をご確認ください。</main>", "Access Denied"),
