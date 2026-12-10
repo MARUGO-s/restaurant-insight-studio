@@ -91,7 +91,15 @@ export function validateReportIntegrity(report: Record<string, any>, agents: Rev
     const statusValid = ["confirmed", "corrected", "unverified", "rejected"].includes(review.status);
     if (!statusValid) productIssues.push(`${path}.status: confirmed/corrected/unverified/rejectedを指定してください`);
     if (!nonempty(review.reason)) productIssues.push(`${path}.reason: 具体的な審査理由が必要です`);
-    if (!validSources(review.sources)) productIssues.push(`${path}.sources: 取得済みの追跡可能なURL配列が必要です`);
+    if (!Array.isArray(review.sources)) {
+      productIssues.push(`${path}.sources: 取得済みの追跡可能なURL配列が必要です`);
+    } else {
+      const invalidSources = review.sources.filter(source => !validSources([source]));
+      if (invalidSources.length) {
+        const sample = invalidSources.slice(0, 3).map(source => String(source).slice(0, 160)).join(", ");
+        productIssues.push(`${path}.sources: 取得済みの追跡可能なURLではありません（${sample}）`);
+      }
+    }
     if (statusValid && review.status !== "corrected" && review.corrected !== undefined && review.corrected !== null) {
       productIssues.push(`${path}.corrected: status=${review.status}にはcorrectedを指定できません`);
     }
@@ -108,7 +116,7 @@ export function validateReportIntegrity(report: Record<string, any>, agents: Rev
     }
     if (["confirmed", "corrected"].includes(review.status) && correctedValid) {
       if (!validSources([display.source]) || !Array.isArray(review.sources) || !review.sources.includes(display.source)) {
-        productIssues.push(`${path}.sources: 採用・訂正商品の出典は取得済みURLを審査根拠に含めてください`);
+        productIssues.push(`${path}.sources: 採用・訂正商品の出典は取得済みURLを審査根拠に含めてください（source=${String(display.source).slice(0, 160)}）`);
       } else {
         const host = new URL(display.source).hostname.toLowerCase();
         if ((host === "gorp.jp" || host.endsWith(".gorp.jp")) && /google\s*(?:マップ|maps)|グーグル\s*マップ/i.test(display.site)) {
