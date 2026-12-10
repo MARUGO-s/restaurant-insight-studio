@@ -52,6 +52,12 @@ assert.ok(bar && bar.reports.length === 1);
 assert.equal(storeIdentityKey("マルゴ四谷", ""), storeIdentityKey("マルゴ 四谷", "https://marugo-s.com/yotsuya/"));
 assert.equal(storeIdentityKey("Bistro CAVACAVA", ""), storeIdentityKey("ビストロ サヴァサヴァ", ""));
 
+const conflict = { ...fixtures[0], id: 'different-branch', storeUrl: 'https://marugo-s.com/another-branch/' };
+const weekly = { ...fixtures[1], issue: { id:'weekly', store_slug:'marugo-yotsuya', report_date:'2020-01-01', revision:1 } };
+const renderMixed = confirmMixedStores => renderToStaticMarkup(React.createElement(MergeDialog, { reports:[conflict,weekly], selectedIds:[conflict.id, weekly.id], confirmMixedStores }));
+assert.match(renderMixed(false), /merge-mixed/);
+assert.match(renderMixed(false), /disabled=""[^>]*>選んだ2件を統合する/);
+assert.doesNotMatch(renderMixed(true), /disabled=""[^>]*>選んだ2件を統合する/);
 const appOnly = fixtures.filter((report) => report.source === "insight_studio");
 assert.equal(appOnly.length, 3, "tab filter would hide Grok Bot reports");
 assert.equal(groupReportsByStore(appOnly).find((group) => group.storeName === "マルゴ 四谷")?.reports.length, 1);
