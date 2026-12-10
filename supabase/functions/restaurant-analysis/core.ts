@@ -927,13 +927,20 @@ function synthesisPayload(input: any, agents: Agent[], repairFeedback: string, c
 }
 
 async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterContext, repairFeedback: string, savedOutput: any): Promise<SynthesisDraft | null> {
-  const { data: rows, error } = await meter.costDb.from("restaurant_insight_cost_events")
+  const regenerationId = meter.researchMetadata?.regeneration_id;
+  let query = meter.costDb.from("restaurant_insight_cost_events")
     .select("id,attempt_number,provider,model,request_status,request_metadata")
     .eq("user_id", meter.userId).eq("run_id", meter.runId).eq("job_id", meter.jobId)
-    .eq("operation", meter.operation).eq("provider", "OpenAI").eq("request_metadata->>synthesis_background", "true")
-    .order("created_at", { ascending: false }).limit(1);
+    .eq("operation", meter.operation).eq("provider", "OpenAI");
+  query = regenerationId
+    ? query.eq("request_metadata->>regeneration_id", regenerationId)
+    : query.eq("request_metadata->>synthesis_background", "true");
+  const { data: rows, error } = await query.order("created_at", { ascending: false }).limit(1);
   if (error) throw new Error("保存済みの統合応答を確認できませんでした。");
   const prior = rows?.[0];
+  if (regenerationId && prior && prior.request_metadata?.synthesis_background !== true) {
+    return await savedSynthesis(meter, savedOutput);
+  }
   const pending = savedOutput.backgroundSynthesisPending === true;
   const priorMetadata = prior?.request_metadata ?? {};
   const priorStatus = priorMetadata.response_status;
@@ -944,7 +951,7 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
   const previousCap = prior?.request_status === "failed" && priorStatus === "incomplete" && priorMetadata.incomplete_reason === "max_output_tokens";
   const resumeCap = previousCap && continuation?.costId === prior?.id && continuation?.responseId === priorResponseId;
   const terminalFailure = ["failed", "cancelled"].includes(priorStatus) || priorMetadata.request_phase === "rejected";
-  const submitting = !prior || (prior.attempt_number !== meter.attempt && (resumeCap || terminalFailure));
+  const submitting = !prior || (!regenerationId && prior.attempt_number !== meter.attempt && (resumeCap || terminalFailure));
   if (submitting) {
     const saved = await savedSynthesis(meter, savedOutput);
     if (saved) return saved;
@@ -956,6 +963,9 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
   if (!submitting && priorStatus === "completed" && prior.request_status === "succeeded"
     && draft && draft.costId === costId && draft.responseId === responseId) {
     return draft;
+  }
+  if (regenerationId && !submitting && (terminalFailure || priorStatus === "incomplete")) {
+    throw new NonBillableSynthesisError(`OpenAIの統合応答が完了しませんでした（${priorMetadata.incomplete_reason || priorStatus || "failed"}）。`, { backgroundSynthesisPending: false });
   }
 
   // The reservation precedes I/O. If acceptance was ambiguous, another POST could buy a duplicate report.
@@ -969,7 +979,7 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
   if (!key) throw new NonBillableSynthesisError("OpenAI APIキーが未設定です。", { backgroundSynthesisPending: false });
   const costMeter = submitting ? meter : { ...meter, attempt: prior.attempt_number };
   const requestModel = submitting ? SYNTHESIS_MODEL : prior.model;
-  const metadata = { synthesis_background: true, ...(continuationOf ? { synthesis_continuation_of: continuationOf } : {}) };
+  const metadata = { ...(meter.researchMetadata ?? {}), synthesis_background: true, ...(continuationOf ? { synthesis_continuation_of: continuationOf } : {}) };
   const body = submitting ? JSON.stringify({ ...synthesisPayload(input, agents, repairFeedback, previous), background: true, store: true }) : undefined;
   if (!pending) await meter.checkpoint?.({ backgroundSynthesisPending: true });
   if (submitting) await saveCost(costMeter, costId, "OpenAI", requestModel, "unknown", {}, { ...metadata, request_phase: "sent" }, true);
@@ -1020,6 +1030,9 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
     return null;
   }
   if (capped) {
+    if (regenerationId) {
+      throw new NonBillableSynthesisError("Astraが出力上限に達しました。重複生成を防ぐため自動で再送しません。", { backgroundSynthesisPending: false });
+    }
     const count = collected?.count ?? ((previous?.count ?? 0) + 1);
     const checkpoint = { backgroundSynthesisPending: false, requiredReportVersion: 3,
       synthesisContinuation: { version: 1, text, toolSources, costId, responseId: data.id, count } };
@@ -1037,7 +1050,7 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
 
 async function synthesize(input: any, agents: Agent[], meter: MeterContext, repairFeedback = "", savedOutput: any = {}) {
   requireResearchProviders(agents);
-  const useBackground = meter.jobId && !meter.researchMetadata?.regeneration_id;
+  const useBackground = Boolean(meter.jobId);
   let integrated = useBackground ? await backgroundSynthesis(input, agents, meter, repairFeedback, savedOutput) : await savedSynthesis(meter, savedOutput);
   if (useBackground && !integrated) return null;
   if (!integrated) {

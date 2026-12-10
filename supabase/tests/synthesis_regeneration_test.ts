@@ -35,36 +35,47 @@ async function execute(d: ReturnType<typeof database>, output: any, extraInput: 
   await executeJob(d.db, { id: "job", job_key: "synthesis", attempts: 3, lease_token: "lease", output }, { id: "run", user_id: "owner", input: { ...input, ...extraInput } });
   return d.calls.filter(c => c.name.endsWith("finish_job")).at(-1).args;
 }
-Deno.test("executor uses only server generation and sends one metered synthesis with precise feedback and tool sources", async () => {
-  const d = database([completed()]), previousFetch = globalThis.fetch; let sent = 0;
+Deno.test("executor uses only server generation and sends one metered background synthesis with precise feedback and tool sources", async () => {
+  const d = database([completed()]), previousFetch = globalThis.fetch, previousKey = Deno.env.get("OPENAI_API_KEY"); let posts = 0, gets = 0;
+  Deno.env.set("OPENAI_API_KEY", "test-only");
   const toolUrl = "https://observed.test/source";
-  globalThis.fetch = async (_url, init) => {
-    sent++; const payload = JSON.parse(String(init?.body));
-    assert.equal(payload.model, "gpt-6.2-astra");
-    assert.equal(payload.stream, true);
-    assert.deepEqual(payload.include, ["web_search_call.action.sources"]);
-    assert.ok(payload.input.includes("claimReviews[2].evidenceQuote: exact quotation mismatch"));
-    assert.equal(d.costs.at(-1).request_metadata.regeneration_id, generation);
-    assert.equal(d.costs.at(-1).request_status, "unknown");
-    assert.equal(d.costs.at(-1).model, "gpt-6.2-astra");
-    const response = { id: "resp-new", model: "gpt-6.2-astra", status: "completed", output_text: JSON.stringify({ critique: "確認の制約を残す", report: withIntegrityReviews(qualityReport(), agents as any) }),
-      output: [{ type: "web_search_call", action: { sources: [{ url: toolUrl }] } }], usage: { input_tokens: 10, output_tokens: 20 } };
-    return new Response(`data: ${JSON.stringify({ type: "response.completed", response })}\n\n`, { headers: { "Content-Type": "text/event-stream" } });
+  globalThis.fetch = async (url, init) => {
+    const method = init?.method ?? "GET";
+    if (method === "POST") {
+      posts++; const payload = JSON.parse(String(init?.body));
+      assert.equal(payload.model, "gpt-6.2-astra");
+      assert.equal(payload.background, true);
+      assert.equal(payload.store, true);
+      assert.deepEqual(payload.include, ["web_search_call.action.sources"]);
+      assert.ok(payload.input.includes("claimReviews[2].evidenceQuote: exact quotation mismatch"));
+      assert.equal(d.costs.at(-1).request_metadata.regeneration_id, generation);
+      assert.equal(d.costs.at(-1).request_metadata.synthesis_background, true);
+      assert.equal(d.costs.at(-1).request_status, "unknown");
+      assert.equal(d.costs.at(-1).model, "gpt-6.2-astra");
+      return Response.json({ id: "resp_new", model: "gpt-6.2-astra", status: "in_progress" });
+    }
+    gets++;
+    assert.ok(String(url).includes("/resp_new"));
+    return Response.json({ id: "resp_new", model: "gpt-6.2-astra", status: "completed", output_text: JSON.stringify({ critique: "確認の制約を残す", report: withIntegrityReviews(qualityReport(), agents as any) }),
+      output: [{ type: "web_search_call", action: { sources: [{ url: toolUrl }] } }], usage: { input_tokens: 10, output_tokens: 20 } });
   };
   try {
-    const finish = await execute(d, { regenerationId: generation, requiredReportVersion: 3, regenerationFeedback: "claimReviews[2].evidenceQuote: exact quotation mismatch" });
-    assert.equal(sent, 1); assert.equal(finish.p_error, null);
+    await executeJob(d.db, { id: "job", job_key: "synthesis", attempts: 3, lease_token: "lease", output: { regenerationId: generation, requiredReportVersion: 3, regenerationFeedback: "claimReviews[2].evidenceQuote: exact quotation mismatch" } }, { id: "run", user_id: "owner", input });
+    assert.equal(posts, 1); assert.equal(gets, 0);
+    assert.ok(d.calls.some(c => c.name === "restaurant_insight_defer_synthesis"));
+    const finish = await execute(d, { ...d.saved, regenerationId: generation, requiredReportVersion: 3 });
+    assert.equal(posts, 1); assert.equal(gets, 1); assert.equal(finish.p_error, null);
     assert.equal(d.saved.synthesisDraft.requiredReportVersion, 3);
     assert.ok(d.saved.synthesisDraft.toolSources.includes(toolUrl));
     assert.equal(d.costs.length, 2);
     assert.equal(d.costs.at(-1).model, "gpt-6.2-astra");
     assert.ok(Math.abs(d.costs.at(-1).list_price_usd - 0.01088) < 1e-10);
     const again = await execute(d, { ...d.saved, regenerationId: generation, requiredReportVersion: 3 });
-    assert.equal(again.p_error, null); assert.equal(sent, 1); assert.equal(d.costs.length, 2);
+    assert.equal(again.p_error, null); assert.equal(posts, 1); assert.equal(gets, 1); assert.equal(d.costs.length, 2);
     const forged = database([completed()]);
     const denied = await execute(forged, {}, { regenerationId: generation, requiredReportVersion: 3 });
-    assert.notEqual(denied.p_error, null); assert.equal(sent, 1); assert.equal(forged.writes.length, 0);
-  } finally { globalThis.fetch = previousFetch; }
+    assert.notEqual(denied.p_error, null); assert.equal(posts, 1); assert.equal(forged.writes.length, 0);
+  } finally { globalThis.fetch = previousFetch; previousKey === undefined ? Deno.env.delete("OPENAI_API_KEY") : Deno.env.set("OPENAI_API_KEY", previousKey); }
 });
 Deno.test("authenticated regeneration API requires exact consent, UUIDs and revision and returns scoped status", async () => {
   const keys = { SUPABASE_URL: "https://offline.invalid", SUPABASE_ANON_KEY: "offline-public", SUPABASE_SERVICE_ROLE_KEY: "offline-service", SUPABASE_PUBLISHABLE_KEYS: "{}" };
@@ -111,11 +122,11 @@ Deno.test("legacy-shaped terminal checkpoint in an authorized generation cannot 
   assert.equal(restored?.requiredReportVersion, 3);
 });
 Deno.test("failed new synthesis checkpoints precise validation feedback and never buys another attempt", async () => {
-  const d = database([completed()]), previousFetch = globalThis.fetch; let sent = 0;
+  const d = database([completed()]), previousFetch = globalThis.fetch, previousKey = Deno.env.get("OPENAI_API_KEY"); let sent = 0;
+  Deno.env.set("OPENAI_API_KEY", "test-only");
   globalThis.fetch = async () => {
     sent++;
-    const response = { id: "resp-new", status: "completed", output_text: JSON.stringify({ critique: "fixture", report: qualityReport() }) };
-    return new Response(`data: ${JSON.stringify({ type: "response.completed", response })}\n\n`);
+    return Response.json({ id: "resp_new", status: "completed", output_text: JSON.stringify({ critique: "fixture", report: qualityReport() }) });
   };
   try {
     const finish = await execute(d, { regenerationId: generation, requiredReportVersion: 3 });
@@ -124,18 +135,20 @@ Deno.test("failed new synthesis checkpoints precise validation feedback and neve
     assert.ok(d.saved.sourceRecovery.validationMessage?.includes("審査"));
     const retry = await execute(d, { ...d.saved, regenerationId: generation, requiredReportVersion: 3 });
     assert.equal(retry.p_retryable, false); assert.equal(sent, 1); assert.equal(d.costs.length, 2);
-  } finally { globalThis.fetch = previousFetch; }
+  } finally { globalThis.fetch = previousFetch; previousKey === undefined ? Deno.env.delete("OPENAI_API_KEY") : Deno.env.set("OPENAI_API_KEY", previousKey); }
 });
-Deno.test("unknown, partial and provider-failed generation results never trigger an automatic repurchase", async () => {
-  const previousFetch = globalThis.fetch;
+Deno.test("unknown, incomplete and provider-failed generation results never trigger an automatic repurchase", async () => {
+  const previousFetch = globalThis.fetch, previousKey = Deno.env.get("OPENAI_API_KEY");
+  Deno.env.set("OPENAI_API_KEY", "test-only");
   try {
-    for (const mode of ["disconnect", "partial", "failed"]) {
+    for (const mode of ["disconnect", "incomplete", "failed"]) {
       const d = database([completed()]); let sent = 0;
       globalThis.fetch = async () => {
         sent++;
         if (mode === "disconnect") throw Error("simulated transport loss");
-        const response = { id: "resp-new", status: mode === "failed" ? "failed" : "in_progress", output_text: "partial public draft" };
-        return new Response(`data: ${JSON.stringify({ type: mode === "failed" ? "response.failed" : "response.created", response })}\n\n`);
+        return Response.json({ id: "resp_new", status: mode === "failed" ? "failed" : "incomplete",
+          ...(mode === "incomplete" ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
+          output_text: "partial public draft" });
       };
       const finish = await execute(d, { regenerationId: generation, requiredReportVersion: 3 });
       assert.equal(sent, 1); assert.notEqual(finish.p_error, null); assert.equal(finish.p_retryable, false);
@@ -143,7 +156,7 @@ Deno.test("unknown, partial and provider-failed generation results never trigger
       assert.equal(sent, 1); assert.equal(d.costs.length, 2); assert.equal(retry.p_retryable, false);
       assert.equal(d.costs.at(-1).request_metadata.regeneration_id, generation);
     }
-  } finally { globalThis.fetch = previousFetch; }
+  } finally { globalThis.fetch = previousFetch; previousKey === undefined ? Deno.env.delete("OPENAI_API_KEY") : Deno.env.set("OPENAI_API_KEY", previousKey); }
 });
 const meter = (db: any) => ({ costDb: db, userId: "owner", runId: "run", jobId: "job", operation: "fact_check_synthesis", researchMetadata: { regeneration_id: generation } });
 Deno.test("authorized generation ignores older completed costs but blocks every own unknown/partial/failed attempt", async () => {
