@@ -8,6 +8,7 @@ import { googleMapsPlacePath } from "./google-maps-profile.ts";
 import { issueQuestionShare } from "./question-share-issuance.mjs";
 import { newReportShareToken } from "../_shared/report-share-token.ts";
 import { officialDisplayName, officialDisplayUrl, storeIdentityKey } from "./store-identity.ts";
+import { hermesOfficialUrl, hermesSourceMeta, weeklyDossier } from "./selected-hermes.ts";
 import { normalizeMergeSites } from "./merge-sites.ts";
 import { loadReferenceFilesForRun } from "./reference-files.ts";
 
@@ -696,7 +697,9 @@ function dbReport(row: any, followups: any[] = []) {
   };
 }
 
-const JOB_LABELS: Record<string, string> = { market: "市場・競合調査", gourmet: "グルメ媒体調査", social_recent: "X調査・最近の体験", social_history: "X調査・過去との比較", synthesis: "反証・総合レポート", merge_reports: "レポートの統合" };
+const SELECTED_MERGE = "merge_selected_hermes_v1";
+const SELECTED_REQUEST_FIELDS = new Set(["action", "reportIds", "hermesReportIds", "confirmMixedStores", "storeName", "storeUrl", "groupName", "selectedSites"]);
+const JOB_LABELS: Record<string, string> = { market: "市場・競合調査", gourmet: "グルメ媒体調査", social_recent: "X調査・最近の体験", social_history: "X調査・過去との比較", synthesis: "反証・総合レポート", merge_reports: "レポートの統合", [SELECTED_MERGE]: "選択したHermes週次原本との統合" };
 const serviceDb = () => createClient(env("SUPABASE_URL"), env("SUPABASE_SERVICE_ROLE_KEY"), { auth: { persistSession: false, autoRefreshToken: false } });
 const rpc = async (db: any, name: string, args: Record<string, unknown> = {}) => {
   const { data, error } = await db.rpc(name, args);
@@ -1157,7 +1160,7 @@ function buildMergePrompt(input: any, agents: Agent[], repairFeedback = "") {
 
 店舗: ${input.storeName}
 公式サイト: ${input.storeUrl}
-統合する元レポート数: ${input.reportIds?.length ?? agents.length}
+統合する元レポート数: ${agents.length}
 ${input.referencePrompt ?? ""}
 
 出力は次のJSONオブジェクトだけです。説明文やコード囲みは不要です。
@@ -1217,14 +1220,21 @@ function normalizeMergedSections(report: any) {
 
 function finalizeMerge(input: any, agents: Agent[], integrated: SynthesisDraft) {
   const parsed = parseIntegratedReport(integrated.text);
+  const allSourceIds = [...input.reportIds, ...(input.hermesReportIds ?? [])];
   const assets = input.mergeSourceAssets ?? { productInventory: [], originalProductInventory: [], researchCoverage: [] };
   const report: Record<string, any> = {
     ...parsed.report,
     detailSections: normalizeMergedSections(parsed.report),
     qualityGate: { version: 2, kind: "merge", model: SYNTHESIS_MODEL, checkedAt: new Date().toISOString() },
-    merge: { model: SYNTHESIS_MODEL, sourceReportIds: input.reportIds, mergedAt: new Date().toISOString() },
+    merge: { model: SYNTHESIS_MODEL, sourceReportIds: allSourceIds, ...(input.hermesReportIds?.length ? { reportIds: input.reportIds, hermesReportIds: input.hermesReportIds, hermesSources: input.hermesSources } : {}), mergedAt: new Date().toISOString() },
     ...(Array.isArray(input.referenceFilesUsed) && input.referenceFilesUsed.length ? { referenceFiles: input.referenceFilesUsed } : {}),
   };
+  if (input.hermesSources?.length) {
+    const section = report.detailSections.find((s: any) => s.id === "reconciliation");
+    const editions = input.hermesSources.map((s: any) => `${s.storeName}｜${s.reportDate}号 第${s.revision}版`);
+    section.body = [section.body, `【明示選択したHermes週次原本】\n${editions.join("\n")}`].filter(Boolean).join("\n\n");
+    section.sources = sourceUrls("", [...(Array.isArray(section.sources) ? section.sources.filter((s: unknown) => typeof s === "string") : []), ...input.hermesSources.flatMap((s: any) => s.sources)]);
+  }
   if (!Array.isArray(report.researchCoverage) || !report.researchCoverage.length) report.researchCoverage = assets.researchCoverage;
   if (!Array.isArray(report.productInventory) || !report.productInventory.length) {
     if (assets.productInventory?.length) report.productInventory = assets.productInventory;
@@ -1239,66 +1249,124 @@ function finalizeMerge(input: any, agents: Agent[], integrated: SynthesisDraft) 
     report_row: {
       store_name: input.storeName, store_url: input.storeUrl, group_name: input.groupName ?? null,
       selected_sites: input.selectedSites,
-      agents: [{ id: "merge", provider: "OpenAI", status: "done", text: `${SYNTHESIS_MODEL} が${input.reportIds.length}件の保存レポートを突き合わせて1本にまとめました。`, sources }],
+      agents: [{ id: "merge", provider: "OpenAI", status: "done", text: `${SYNTHESIS_MODEL} が${allSourceIds.length}件の保存レポートを突き合わせて1本にまとめました。`, sources }],
       critique: parsed.critique, critique_sources: sourceUrls(parsed.critique).filter((url) => known.has(canonicalSource(url))),
       report: JSON.stringify(report), report_sources: sources,
-      source: "merged", source_report_ids: input.reportIds,
+      source: "merged", source_report_ids: allSourceIds,
     },
   };
 }
 
-function parseReportIds(value: unknown) {
-  if (!Array.isArray(value)) return [];
-  const ids = [...new Set(value.map((id) => clean(id, 64)).filter((id) => /^[0-9a-f-]{36}$/i.test(id)))];
-  return ids;
+function parseReportIds(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 8 || value.some(id => typeof id !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id) || id.length !== 36)) {
+    throw new Error("統合元のレポートIDが不正です");
+  }
+  return value.map(id => id.toLowerCase());
 }
-
-async function queueMerge(db: any, userId: string, input: any) {
-  if (!env("OPENAI_API_KEY")) throw new Error("OpenAI APIキーを設定してください");
+function mergeSelection(input: any) {
   const reportIds = parseReportIds(input.reportIds);
-  if (reportIds.length < 2 || reportIds.length > 8) throw new Error("統合するレポートを2件以上、8件以内で選んでください");
+  const hermesReportIds = input.hermesReportIds === undefined ? [] : parseReportIds(input.hermesReportIds);
+  const all = [...reportIds, ...hermesReportIds];
+  if (all.length < 2 || all.length > 8 || new Set(all).size !== all.length) throw new Error("統合するレポートを重複なく2件以上、8件以内で選んでください");
+  return { reportIds, hermesReportIds };
+}
+async function ordinaryMergeReports(db: any, userId: string, reportIds: string[]) {
+  if (!reportIds.length) return [];
   const { data: rows, error } = await db.from("restaurant_insight_reports").select("*").in("id", reportIds);
   if (error) throw error;
-  const byId = new Map((rows ?? []).map((row: any) => [row.id, row]));
-  const reports = reportIds.map((id) => byId.get(id)).filter((row): row is any => !!row);
-  if (reports.length !== reportIds.length) throw new Error("選べるレポートが見つかりません");
-  if (reports.some((row: any) => row.deleted_at)) throw new Error("ゴミ箱のレポートは復元してから統合してください");
-  if (reports.some((row: any) => !canReadReport(row, userId))) throw new Error("見る権限のないレポートは統合できません");
-  const keys = new Set(reports.map((row: any) => storeIdentityKey(row.store_name, row.store_url)));
+  const byId = new Map<string, any>((rows ?? []).map((row: any) => [row.id, row]));
+  return reportIds.map(id => {
+    const row = byId.get(id);
+    if (!canReadReport(row, userId) || row.deleted_at) throw new Error("統合元のレポートを読み取れませんでした");
+    return row;
+  });
+}
+function checkSelectedParents(rows: any[], selected: string[]) {
+  for (const row of rows) {
+    if (row.source !== "merged") continue;
+    const parents = parseReportIds(row.source_report_ids);
+    if (parents.length < 2 || parents.some(id => selected.includes(id))) {
+      throw new Error("統合版に収録済みの原本、または来歴を確認できない原本は選択できません");
+    }
+  }
+  // The database checks the complete authorized ancestry at enqueue and lease read.
+}
+function checkMergeBranches(rows: any[], input: any) {
+  const keys = new Set(rows.map(row => row.store_slug && !row.store_url ? `hermes:${row.store_slug}` : storeIdentityKey(row.store_name, row.store_url ?? "")));
   if (keys.size > 1 && input.confirmMixedStores !== true) {
     throw new Error("異なる店舗のレポートが混ざっています。内容を確認したうえで、別店舗の統合を明示してください。");
   }
+}
+function addWeeklyIssue(seen: Set<string>, row: any) {
+  const key = `${row.store_slug}:${row.report_date}`;
+  if (seen.has(key)) throw new Error("同じHermes週次号は1つの版だけ選んでください");
+  seen.add(key);
+}
+async function queueMerge(db: any, userId: string, input: any, userDb?: any) {
+  if (!env("OPENAI_API_KEY")) throw new Error("OpenAI APIキーを設定してください");
+  const { reportIds, hermesReportIds } = mergeSelection(input);
+  const reports = await ordinaryMergeReports(db, userId, reportIds);
+  if (hermesReportIds.length) {
+    checkSelectedParents(reports, [...reportIds, ...hermesReportIds]);
+    if (!userDb) throw new Error("選択したHermes原本を確認できません");
+    const { data, error } = await userDb.from("restaurant_insight_hermes_reports")
+      .select("id,owner_id,store_slug,store_name,report_date,revision").eq("owner_id", userId).in("id", hermesReportIds);
+    if (error) throw error;
+    const owned = new Map<string, any>((data ?? []).filter((r: any) => r.owner_id === userId).map((r: any) => [r.id, r]));
+    const seenIssues = new Set<string>();
+    for (const id of hermesReportIds) {
+      const issue = owned.get(id);
+      if (!issue) throw new Error("選択したHermes原本を確認できません");
+      hermesSourceMeta(issue);
+      addWeeklyIssue(seenIssues, issue);
+      reports.push({ store_name: issue.store_name, store_url: hermesOfficialUrl(issue.store_slug), store_slug: issue.store_slug });
+    }
+  }
+  checkMergeBranches(reports, input);
   const first = reports[0];
-  const storeName = officialDisplayName(clean(input.storeName, 120) || first.store_name, clean(input.storeUrl, 600) || first.store_url);
-  const storeUrl = officialDisplayUrl(storeName, clean(input.storeUrl, 600) || first.store_url);
+  if (first.store_slug && !first.store_url) throw new Error("選択したHermes原本の支店の公式URLを確認できません");
+  // In a weekly merge the actual first selected row determines the destination,
+  // not a supplied URL/name which could silently relabel a different branch.
+  const name = hermesReportIds.length ? first.store_name : clean(input.storeName, 120) || first.store_name;
+  const url = hermesReportIds.length ? first.store_url : clean(input.storeUrl, 600) || first.store_url;
+  const storeName = officialDisplayName(name, url), storeUrl = officialDisplayUrl(storeName, url);
   if (!storeName || !storeUrl) throw new Error("店舗名と公式サイトURLを確認してください");
   const selectedSites = normalizeMergeSites(input.selectedSites?.length ? input.selectedSites : reports.flatMap((row: any) => row.selected_sites ?? []), storeUrl);
   const sites = selectedSites.length ? selectedSites : [{ id: "official", name: "公式サイト", url: storeUrl }];
   const references = await loadReferenceFilesForRun(db, sites.map((site) => site.id));
-  return await rpc(db, "restaurant_insight_queue_merge_run", {
+  return await rpc(db, hermesReportIds.length ? "restaurant_insight_queue_selected_hermes_v1" : "restaurant_insight_queue_merge_run", {
     p_user_id: userId,
-    p_input: { mode: "merge", storeName, storeUrl, groupName: clean(input.groupName, 120) || first.group_name || null, selectedSites: sites, reportIds, confirmMixedStores: input.confirmMixedStores === true, ...references },
+    p_input: { mode: "merge", storeName, storeUrl, groupName: clean(input.groupName, 120) || first.group_name || null, selectedSites: sites, reportIds, ...(hermesReportIds.length ? { hermesReportIds, mergeContract: SELECTED_MERGE } : {}), confirmMixedStores: input.confirmMixedStores === true, ...references },
   });
 }
 
 async function runMergeJob(db: any, run: any, job: any, meter: MeterContext) {
-  const reportIds = parseReportIds(run.input?.reportIds);
-  const { data: rows, error } = await db.from("restaurant_insight_reports").select("*").in("id", reportIds);
-  if (error) throw error;
-  const byId = new Map((rows ?? []).map((row: any) => [row.id, row]));
-  const reports = reportIds.map((id) => byId.get(id)).filter(Boolean);
-  if (reports.length !== reportIds.length || reports.some((row: any) => !canReadReport(row, run.user_id) || row.deleted_at)) {
-    throw new Error("統合元のレポートを読み取れませんでした");
+  const {reportIds, hermesReportIds} = mergeSelection(run.input);
+  const reports = await ordinaryMergeReports(db, run.user_id, reportIds);
+  if (hermesReportIds.length) checkSelectedParents(reports, [...reportIds, ...hermesReportIds]);
+  const agents: Agent[] = reports.map((row, index) => {
+    const item = compactSourceReport(row, index);
+    return { id: `merge-source-${index + 1}`, provider: String(item.packed.sourceLabel), status: "done", text: item.text, sources: item.sources };
+  });
+  const seenIssues = new Set<string>();
+  const hermesSources = [];
+  for (const id of hermesReportIds) {
+    // Read one original at a time, only under the active job lease. Neither the
+    // private HTML nor a copy of it belongs in the run input or a checkpoint.
+    const row = await rpc(db, "restaurant_insight_selected_hermes_source", { p_job_id: job.id, p_lease_token: job.lease_token, p_report_id: id });
+    if (!row || row.id !== id || row.owner_id !== run.user_id) throw new Error("選択したHermes原本を確認できません");
+    addWeeklyIssue(seenIssues, row);
+    const dossier = weeklyDossier(row);
+    hermesSources.push({ ...dossier.meta, sources: dossier.sources });
+    agents.push({ id: `merge-source-${agents.length + 1}`, provider: "Hermes", status: "done", text: dossier.text, sources: dossier.sources });
   }
-  const compacted = reports.map((row: any, index: number) => compactSourceReport(row, index));
-  const agents: Agent[] = compacted.map((item, index) => ({
-    id: `merge-source-${index + 1}`,
-    provider: String(item.packed.sourceLabel),
-    status: "done" as const,
-    text: item.text,
-    sources: item.sources,
-  }));
-  return await synthesize({ ...run.input, mode: "merge", reportIds, mergeSourceAssets: collectMergeAssets(reports) }, agents, meter, job.output?.regenerationFeedback ?? job.error_message ?? "", job.output);
+  if (hermesSources.length) {
+    const rows = [...reports, ...hermesSources.map(s => ({ store_name: s.storeName, store_slug: s.storeSlug, store_url: hermesOfficialUrl(s.storeSlug) }))];
+    checkMergeBranches(rows, run.input);
+    const first = rows[0], name = officialDisplayName(first.store_name, first.store_url ?? "");
+    if ((first.store_slug && !first.store_url) || name !== run.input.storeName || officialDisplayUrl(name, first.store_url ?? "") !== run.input.storeUrl) throw new Error("統合先の支店を再確認してください");
+  }
+  return await synthesize({ ...run.input, mode: "merge", reportIds, hermesReportIds, hermesSources, mergeSourceAssets: collectMergeAssets(reports) }, agents, meter, job.output?.regenerationFeedback ?? job.error_message ?? "", job.output);
 }
 
 async function queueAnalysis(db: any, userId: string, input: any) {
@@ -1362,6 +1430,14 @@ async function executeJob(db: any, job: any, run: any) {
     },
   });
   try {
+    // Check before any research or provider dispatch, including mismatched non-merge job keys.
+    const selectedJob = job.job_key === SELECTED_MERGE;
+    const hasWeekly = run.input.hermesReportIds !== undefined && !(Array.isArray(run.input.hermesReportIds) && run.input.hermesReportIds.length === 0);
+    if (selectedJob || hasWeekly || run.input.mergeContract !== undefined) {
+      if (!selectedJob || run.input.mergeContract !== SELECTED_MERGE || run.input.mode !== "merge" || !Array.isArray(run.input.hermesReportIds) || !run.input.hermesReportIds.length || "internalSource" in run.input || "internalSourceAuth" in run.input) {
+        throw new Error("選択原本と統合工程の形式が一致しません");
+      }
+    }
     const prompts = buildResearchPrompts(run.input);
     const previous = job.output?.text ? `\n前回の途中ノート（未検証。本文が途切れている場合あり）。出典を検証し、今回の取得結果と統合して完成させること。\n${clean(job.output.text, 18000)}` : "";
     let output: any;
@@ -1396,7 +1472,7 @@ async function executeJob(db: any, job: any, run: any) {
         if (deferred === false) throw new Error("次回の統合応答確認を予約できませんでした。");
         return;
       }
-    } else if (job.job_key === "merge_reports") {
+    } else if (job.job_key === "merge_reports" || selectedJob) {
       output = await runMergeJob(db, run, job, meter("report_merge"));
       if (output === null) {
         const deferred = await rpc(db, "restaurant_insight_defer_synthesis", { p_job_id: job.id, p_lease_token: job.lease_token });
@@ -1425,7 +1501,8 @@ export async function handleWorker(req: Request) {
     const body = await req.json();
     if (!/^[0-9a-f-]{36}$/i.test(body.jobId ?? "") || !/^[0-9a-f]{64}$/i.test(body.dispatchToken ?? "")) return json({ error: "Invalid dispatch" }, 401);
     const db = serviceDb();
-    const claim = await rpc(db, "restaurant_insight_claim_job", { p_job_id: body.jobId, p_dispatch_token: body.dispatchToken });
+    if (body.contract !== undefined && body.contract !== SELECTED_MERGE) return json({ error: "Unsupported dispatch" }, 409);
+    const claim = await rpc(db, body.contract === SELECTED_MERGE ? "restaurant_insight_claim_selected_hermes_v1" : "restaurant_insight_claim_job", { p_job_id: body.jobId, p_dispatch_token: body.dispatchToken });
     if (!claim?.job || !claim?.run) return json({ error: "Expired or used dispatch" }, 409);
     EdgeRuntime.waitUntil(executeJob(db, claim.job, claim.run).catch((error) => console.error("restaurant job interrupted", claim.job.id, clean(error instanceof Error ? error.message : error, 300))));
     return json({ accepted: true }, 202);
@@ -1527,6 +1604,14 @@ export async function handleApi(req: Request) {
     if (authError || !auth.user) return json({ error: "ログインし直してください" }, 401);
     const input = await req.json();
     const userId = auth.user.id;
+    if (input.action === SELECTED_MERGE) {
+      if (Object.keys(input).some(key => !SELECTED_REQUEST_FIELDS.has(key)) || !parseReportIds(input.hermesReportIds).length ||
+        (input.confirmMixedStores !== undefined && typeof input.confirmMixedStores !== "boolean") ||
+        (input.selectedSites !== undefined && !Array.isArray(input.selectedSites))) throw new Error("選択原本の統合操作の形式が不正です");
+    } else if (Object.hasOwn(input, "mergeContract") || (Object.hasOwn(input, "hermesReportIds") &&
+      !(input.action === "merge_reports" && Array.isArray(input.hermesReportIds) && input.hermesReportIds.length === 0))) {
+      throw new Error("選択したHermes原本には専用の統合操作が必要です");
+    }
     if (input.action === "create_question_share") {
       if (Object.keys(input).length !== 2 || !Object.hasOwn(input,"reportId")) return json({error:"指定内容を確認してください。"},400);
       const reportId=reportIdFor(input.reportId);
@@ -1588,7 +1673,7 @@ export async function handleApi(req: Request) {
       return json({ costs: costs ?? [] });
     }
     if (input.action === "run_status") return json(await getRunStatus(db, userId, clean(input.runId, 64)));
-    if (input.action === "analyze" || input.action === "question" || input.action === "retry_run" || input.action === "diagnose_gemini" || input.action === "regenerate_synthesis" || input.action === "merge_reports") {
+    if (input.action === "analyze" || input.action === "question" || input.action === "retry_run" || input.action === "diagnose_gemini" || input.action === "regenerate_synthesis" || input.action === "merge_reports" || input.action === SELECTED_MERGE) {
       const serviceKey = env("SUPABASE_SERVICE_ROLE_KEY");
       if (!serviceKey) throw new Error("利用量記録用のサーバー設定を確認してください");
       const costDb = createClient(env("SUPABASE_URL"), serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
@@ -1606,8 +1691,8 @@ export async function handleApi(req: Request) {
         await rpc(costDb, "restaurant_insight_dispatch_jobs");
         return json({ runId, status: "running" }, 202);
       }
-      if (input.action === "merge_reports") {
-        const runId = await queueMerge(costDb, userId, input);
+      if (input.action === "merge_reports" || input.action === SELECTED_MERGE) {
+        const runId = await queueMerge(costDb, userId, input, db);
         await rpc(costDb, "restaurant_insight_dispatch_jobs");
         return json({ runId, status: "running" }, 202);
       }
