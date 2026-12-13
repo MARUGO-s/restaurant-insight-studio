@@ -418,7 +418,6 @@ function createBrowserFallbacks(get: typeof fetch, renderer: BrowserRunConfig | 
   };
 }
 
-// Only direct course pages under a recorded list. No browser/API fallback or redirects.
 // Legacy drafts predate the source index. Neither an origin match nor a
 // note is evidence: they only narrow which public pages we may read once.
 export function legacyPageTargets(missing: string[], notes: string[], observed: string[], trustedHosts: string) {
@@ -464,32 +463,96 @@ export async function verifyLegacyPages(targets: string[]) {
   return results.filter(p => p !== null);
 }
 
+export const MAX_HOTPEPPER_COURSES = 20; // Same as the course comparison in the research brief.
+const HOTPEPPER_CONCURRENCY = 3;
+export type CoursePage = { url: string; retrievedAt: string; text: string };
+
 export function hotpepperTargets(missing: string[], toolSources: string[]) {
   const lists = new Set(toolSources);
-  const targets = [...new Set(missing)].filter(url => {
+  return [...new Set(missing)].filter(url => {
     const match = /^(https:\/\/www\.hotpepper\.jp\/strJ\d{9}\/)course_cno[a-z]\d{2,4}\/$/.exec(url);
     return match && lists.has(`${match[1]}course/`);
-  });
-  return targets.length <= 3 ? targets : [];
+  }).slice(0, MAX_HOTPEPPER_COURSES);
 }
 
-export async function verifyHotpepperCourses(missing: string[], toolSources: string[]) {
+export async function readHotpepperListing(storeName: string, selectedUrl: string, observed: string[], gourmetNotes: string[]):
+  Promise<{ url: string; text: string; retrievedAt: string; links: string[] } | null> {
+  const storeRoot = (value: string) =>
+    /^(https:\/\/www\.hotpepper\.jp\/strJ\d{9}\/)(?:course(?:_cno[a-z]\d{2,4})?\/)?$/.exec(value)?.[1];
+  let root = storeRoot(selectedUrl);
+  if (!selectedUrl) {
+    // A note can narrow independently observed stores, never add a new one.
+    const noted = new Set(gourmetNotes.map(storeRoot));
+    const matches = new Set(observed.map(storeRoot).filter(candidate => candidate && noted.has(candidate)));
+    if (matches.size !== 1) return null;
+    root = [...matches][0];
+  }
+  if (!root) return null;
+  const url = root + "course/";
+  try {
+    const $ = await readPublicHtml(url, 1024 * 1024);
+    $("script,style,noscript,template").remove();
+    const canonical = $('link[rel="canonical"]'), shop = $("h1.shopName");
+    if (canonical.length !== 1 || canonical.attr("href") !== url || shop.length !== 1) return null;
+    const normalize = (s: string) => s.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+    const name = shop.text().trim(), expected = normalize(storeName), actual = normalize(name);
+    if (!actual || (!selectedUrl && (!expected || actual !== expected))) return null;
+    const labels = new Map<string, string>();
+    $(".courseList .courseCassetteTitle a[href]").each((_, el) => {
+      const anchor = $(el), href = anchor.attr("href")!;
+      const target = href.startsWith("/") ? "https://www.hotpepper.jp" + href : href;
+      const title = anchor.text().trim().replace(/\s+/g, " ");
+      if (!title || labels.has(target) || !target.startsWith(root)) return;
+      const price = anchor.closest("li").find(".coursePrice .priceNumberWrap").text().replace(/\s+/g, "");
+      labels.set(target, [title.slice(0, 180), price.slice(0, 40)].filter(Boolean).join(" ／ "));
+    });
+    const links = hotpepperTargets([...labels.keys()], [url]);
+    if (!links.length) return null;
+    const text = [name.slice(0, 120), ...links.map(link => labels.get(link))].join("\n");
+    return { url, text, retrievedAt: new Date().toISOString(), links };
+  } catch { return null; }
+}
+
+async function readHotpepperCourse(url: string): Promise<CoursePage | null> {
+  try {
+    const $ = await readPublicHtml(url, 512 * 1024);
+    $("script,style,noscript,template").remove();
+    const canonical = $('link[rel="canonical"]');
+    const name = $(".courseNameText").text().trim();
+    const price = $(".courseDetailPriceNumber").text().trim();
+    const details = $(".courseDetailContent");
+    $(".courseMenu br").replaceWith("\n");
+    const menu = $(".courseMenu").text().trim().replace(/\n+/g, "\n");
+    if (canonical.length !== 1 || canonical.attr("href") !== url || !name || !/^\d[\d,]*$/.test(price)
+      || !details.text().includes("利用人数") || menu.length < 10) return null;
+    // Some listings omit the dish count. Require actual booking fields and
+    // consecutive numbered dishes instead. Do not infer or publish a count.
+    if (!details.text().includes("品数")) {
+      const field = (label: string) => details.find("th").filter((_, el) => $(el).text().trim() === label)
+        .next("td").text().normalize("NFKC").trim();
+      const lines = menu.normalize("NFKC").split("\n").map(line => line.trim()).filter(Boolean);
+      if (!/\d+\s*名/.test(field("利用人数")) || !/\d{1,2}:\d{2}\s*[~〜-]\s*\d{1,2}:\d{2}/.test(field("予約可能時間"))
+        || ![1, 2, 3].every(n => new RegExp(`^${n}[.、]\\s*[^\\s\\d]`).test(lines[n - 1] ?? ""))) return null;
+    }
+    const terms = details.find("tr").map((_, row) => $(row).text().replace(/\s+/g, " ").trim()).get();
+    return { url, retrievedAt: new Date().toISOString(),
+      text: [name, `料金欄 ${price}円`, ...(terms.length ? terms : [details.text().trim()]), menu].join("\n").slice(0, 8000) };
+  } catch { return null; }
+}
+
+// Limit simultaneous requests, not the report to one batch. Reserve each
+// batch before dispatch so a stale lease cannot continue reading pages.
+export async function verifyHotpepperCourses(missing: string[], toolSources: string[],
+  beforeBatch?: (attempted: string[], completed: CoursePage[]) => Promise<void>) {
   const targets = hotpepperTargets(missing, toolSources);
-  const pages = await Promise.all(targets.map(async url => {
-    try {
-      const $ = await readPublicHtml(url, 512 * 1024);
-      $("script,style,noscript,template").remove();
-      const canonical = $('link[rel="canonical"]');
-      const name = $(".courseNameText").text().trim();
-      const price = $(".courseDetailPriceNumber").text().trim();
-      const details = $(".courseDetailContent").text().trim();
-      const menu = $(".courseMenu").text().trim();
-      if (canonical.length !== 1 || canonical.attr("href") !== url || !name || !/^\d[\d,]*$/.test(price)
-        || !details.includes("利用人数") || !details.includes("品数") || menu.length < 10) return null;
-      return { url, retrievedAt: new Date().toISOString(), text: [name, price, details, menu].join("\n").slice(0, 8000) };
-    } catch { return null; }
-  }));
-  return pages.filter(page => page !== null);
+  const pages: CoursePage[] = [];
+  for (let i = 0; i < targets.length; i += HOTPEPPER_CONCURRENCY) {
+    const end = i + HOTPEPPER_CONCURRENCY;
+    await beforeBatch?.(targets.slice(0, end), pages);
+    const batch = await Promise.all(targets.slice(i, end).map(readHotpepperCourse));
+    pages.push(...batch.filter(page => page !== null));
+  }
+  return pages;
 }
 
 export function tabelogTargets(sources: string[], saved: DirectPage[]) {

@@ -12,7 +12,7 @@ const toolSource = "https://observed.test/source";
 const market = { id: "market", provider: "OpenAI", status: "done", text: "市場の調査記録", sources: [evidenceUrl], toolSources: [evidenceUrl] };
 const gourmet = { id: "gourmet", provider: "Google Gemini", status: "done", text: "媒体の調査記録", sources: [evidenceUrl], menuInventory: [] };
 const social = { id: "social", provider: "xAI Grok", status: "done", text: "Xで確認した調査記録", sources: [evidenceUrl] };
-const research = [
+const research: { run_id: string; job_key: string; status: string; output: typeof social & { toolSources?: string[]; menuInventory?: unknown[] } }[] = [
   { run_id: run.id, job_key: "market", status: "done", output: market },
   { run_id: run.id, job_key: "gourmet", status: "done", output: gourmet },
   { run_id: run.id, job_key: "social_recent", status: "done", output: social },
@@ -31,7 +31,7 @@ const historicalCost = {
   request_metadata: { provider_response_id: "resp_old_foreground", response_status: "in_progress" },
 };
 
-function fakeDatabase(initial: Record<string, any>[] = []) {
+function fakeDatabase(initial: Record<string, any>[] = [], jobs = research, input = qualityInput) {
   const costs = structuredClone(initial);
   const calls: { name: string; args: Record<string, any> }[] = [];
   const saved: Record<string, any> = {};
@@ -62,7 +62,7 @@ function fakeDatabase(initial: Record<string, any>[] = []) {
         },
         update(row: Record<string, any>) { patch = row; return query; },
         then(resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) {
-          let rows = (table === "restaurant_insight_jobs" ? research : costs).filter(row => filters.every(matches => matches(row)));
+          let rows = (table === "restaurant_insight_jobs" ? jobs : costs).filter(row => filters.every(matches => matches(row)));
           if (sortKey) rows = rows.toSorted((a, b) => String(get(a, sortKey)).localeCompare(String(get(b, sortKey))) * (descending ? -1 : 1));
           if (patch) for (const row of rows) Object.assign(row, structuredClone(patch));
           rows = rows.slice(0, limit);
@@ -83,7 +83,7 @@ function fakeDatabase(initial: Record<string, any>[] = []) {
     costs, calls, saved,
     execute: (attempts: number, output: Record<string, any> = saved) => executeJob(db, {
       id: jobId, job_key: "synthesis", attempts, max_attempts: 11, lease_token: "test-lease", output: structuredClone(output),
-    }, run),
+    }, { ...run, input }),
     executeMarket: () => executeJob(db, {
       id: "test-market-job", job_key: "market", attempts: 1, max_attempts: 3, lease_token: "test-lease", output: {},
     }, run),
@@ -178,11 +178,66 @@ Deno.test("source pass confirms one missing course for many citations once, incl
   });
 });
 
-Deno.test("source pass refuses untrusted pages, redirects and excessive batches; no repeat even after a failure", async () => {
+function lunchHtml(url: string) {
+  return `<link rel="canonical" href="${url}"><h2 class="courseNameText">選べるランチ</h2>
+    <div class="courseDetailContent"><span class="courseDetailPriceNumber">3,500</span>
+      <table><tr><th>利用人数</th><td>1～6名のご予約</td></tr>
+      <tr><th>予約可能時間</th><td>11:30～14:00</td></tr></table></div>
+    <p class="courseMenu">1.前菜の盛り合わせ<br><br>2.魚料理<br>3.季節の果物</p>`;
+}
+const details = (n: number) => Array.from({ length: n }, (_, i) => detail.replace("d01", "d" + String(i + 1).padStart(2, "0")));
+
+Deno.test("saved synthesis verifies five courses including a numbered menu in groups of three with no new model call", async () => {
+  const urls = details(5);
+  const d = savedCitations([...urls, detail], [courseList]);
+  const costs = structuredClone(d.costs);
+  const seen: string[] = [];
+  let active = 0, peak = 0;
+  await withProvider(async (target, init) => {
+    assert.equal(init?.method, "GET");
+    seen.push(String(target));
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+    return html(String(target) === detail ? lunchHtml(detail) : courseHtml(String(target)));
+  }, async () => {
+    await d.execute(2);
+    assert.equal(d.finish().p_error, null);
+    assert.equal(JSON.parse(d.saved.report_row.report).qualityGate.hotpepperCourses.pages.length, 5);
+    await d.execute(3);
+    assert.equal(d.finish().p_error, null);
+    assert.deepEqual(seen, urls);
+    assert.equal(peak, 3);
+    assert.equal(d.saved.synthesisDraft.text, d.text);
+    assert.deepEqual(d.costs, costs);
+  });
+});
+
+Deno.test("a failed course never becomes evidence or causes the other verified pages to be fetched again", async () => {
+  const urls = details(6);
+  const d = savedCitations(urls, [courseList]);
+  let calls = 0;
+  await withProvider(async url => {
+    calls++;
+    return html(url === urls[3] ? lunchHtml(detail) : courseHtml(String(url)));
+  }, async () => {
+    for (const i of [2, 3]) {
+      await d.execute(i);
+      assert.equal(d.finish().p_retryable, false);
+      assert.equal(d.saved.report_row, undefined);
+      assert.equal(d.saved.courseSourceCheck.hpPages.length, 5);
+      assert.equal(calls, 6);
+    }
+  });
+});
+
+Deno.test("source pass refuses untrusted pages, redirects and incomplete menus; no repeat even after a failure", async () => {
   for (const [urls, response, count] of [
     [[detail.replace("0001/", "0002/")], () => html(courseHtml()), 0],
     [[detail + "?next=1", detail.replace(".jp/", ".jp.example/"), "https://other.test/x"], () => html(courseHtml()), 0],
-    [[1, 2, 3, 4].map(n => detail.replace("d01", `d0${n}`)), () => html(courseHtml()), 0],
+    [[detail], () => html(lunchHtml(detail).replace("2.魚料理", "4.魚料理")), 1],
+    [[detail], () => html(lunchHtml(detail).replace("予約可能時間", "備考")), 1],
+    [[detail], () => html(lunchHtml(detail).replace("1～6名", "")), 1],
     [[detail], () => Response.redirect("https://other.test/"), 1],
     [[detail], () => html(courseHtml(courseList)), 1],
     [[detail], () => html(courseHtml().replace("courseMenu", "footer")), 1],
@@ -200,6 +255,103 @@ Deno.test("source pass refuses untrusted pages, redirects and excessive batches;
       }
       assert.equal(calls, count);
       assert.equal(d.costs.length, 1);
+    });
+  }
+});
+
+const storeRoot = new URL("../", courseList).href;
+const hotpepperInput = { ...qualityInput, selectedSites: [...qualityInput.selectedSites, { id: "hotpepper", name: "ホットペッパー", url: "" }] };
+function courseResearch() {
+  const jobs = structuredClone(research);
+  jobs[0].output = { ...market, toolSources: [evidenceUrl, storeRoot] };
+  jobs[1].output = { ...gourmet, text: gourmet.text + " " + courseList };
+  return jobs;
+}
+function listingHtml(links: string[], shop = "テスト 店") {
+  return `<link rel="canonical" href="${courseList}"><h1 class="shopName">${shop}</h1>
+    <ul class="courseList">${links.map(url => `<li><p class="courseCassetteTitle"><a href="${url}">ランチ 3,000円</a></p></li>`).join("")}</ul>`;
+}
+
+Deno.test("before synthesis only listed same-store pages with valid bodies enter the pinned ledger, including after polling", async () => {
+  const d = fakeDatabase([], courseResearch(), hotpepperInput);
+  const bad = details(2)[1];
+  const seen: string[] = [];
+  let prompt = "";
+  await withProvider(async (target, init) => {
+    const url = String(target);
+    seen.push(url);
+    if (url === courseList) return html(listingHtml([new URL(detail).pathname, detail, bad,
+      detail.replace("0001/", "0002/"), detail + "cpnh01/", detail + "?x=1", "https://example.invalid/"]));
+    if (url === detail) return html(lunchHtml(detail));
+    if (url === bad) return html(lunchHtml(detail));
+    if (init?.method === "POST") {
+      prompt = JSON.parse(String(init.body)).input;
+      return providerResponse("queued");
+    }
+    const r = withIntegrityReviews(qualityReport(), [market, gourmet, social]);
+    r.researchCoverage.push({ ...r.researchCoverage[0], targetId: "hotpepper", sources: ["SRC4"] });
+    r.claimReviews[1].sources = ["SRC4"];
+    return providerSegment(responseId, "completed", JSON.stringify({ critique: "価格差の確認が必要", report: r }));
+  }, async () => {
+    await d.execute(1);
+    assert.deepEqual(seen.slice(0, 3), [courseList, detail, bad]);
+    assert.equal(seen.length, 4);
+    assert.deepEqual(d.saved.sourceIndex, [evidenceUrl, storeRoot, courseList, detail]);
+    assert.ok(prompt.includes('"SRC4":"' + detail + '"'));
+    assert.ok(prompt.includes('"sourceId":"SRC4"') && prompt.includes("選べるランチ") && prompt.includes("料金欄 3,500円"));
+    assert.ok(prompt.includes("ランチ 3,000円") && prompt.includes("正しい販売価格は未確認"));
+    assert.ok(!prompt.includes(bad));
+    await d.execute(2);
+    await d.execute(3);
+    assert.equal(seen.length, 5);
+    const report = JSON.parse(d.saved.report_row.report);
+    assert.deepEqual(report.claimReviews[1].sources, [detail]);
+    assert.equal(report.qualityGate.sourceLedger.SRC4, detail);
+    assert.equal(report.qualityGate.hotpepperCourses.pages.length, 2);
+    assert.ok(!d.saved.report_row.report.includes("前菜の盛り合わせ"));
+    assert.equal(d.costs.length, 1);
+  });
+});
+
+Deno.test("a note alone, ambiguous store, or mismatched listing cannot add evidence", async () => {
+  for (const mode of ["note", "ambiguous", "name", "canonical", "host"]) {
+    const jobs = courseResearch();
+    const other = storeRoot.replace("0001", "0002");
+    if (mode === "note") jobs[0].output = { ...market };
+    if (mode === "ambiguous") {
+      jobs[0].output = { ...market, toolSources: [evidenceUrl, storeRoot, other] };
+      jobs[1].output.text += " " + other;
+    }
+    const input = structuredClone(hotpepperInput);
+    if (mode === "host") input.selectedSites[1].url = courseList.replace(".jp/", ".jp.invalid/");
+    const d = fakeDatabase([], jobs, input);
+    const calls: string[] = [];
+    await withProvider(async (target, init) => {
+      if (init?.method === "POST") return providerResponse("queued");
+      calls.push(String(target));
+      return html(mode === "name" ? listingHtml([detail], "テスト店 別館") : listingHtml([detail]).replace(courseList, other));
+    }, async () => {
+      await d.execute(1);
+      assert.deepEqual(calls, ["name", "canonical"].includes(mode) ? [courseList] : []);
+      assert.ok(!d.saved.sourceIndex.includes(detail) && !d.saved.sourceIndex.includes(courseList));
+    });
+  }
+});
+
+Deno.test("old mixed checkpoints preserve earlier checks but can recover a skipped group of courses", async () => {
+  for (const n of [1, 5, 21]) {
+    const urls = details(n);
+    const d = savedCitations(urls, [courseList]);
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(d.text));
+    const originalHash = [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, "0")).join("");
+    d.saved.courseSourceCheck = { originalHash, costId: historicalCost.id, responseId, hpPages: [], courseDetailVerification: [] };
+    let calls = 0;
+    await withProvider(async url => { calls++; return html(courseHtml(String(url))); }, async () => {
+      await d.execute(2);
+      await d.execute(3);
+      assert.equal(calls, n === 1 ? 0 : Math.min(20, n));
+      assert.equal(Boolean(d.saved.report_row), n === 5);
+      if (n === 21) assert.deepEqual(d.saved.sourceRecovery.unmatchedSources, [urls[20]]);
     });
   }
 });
