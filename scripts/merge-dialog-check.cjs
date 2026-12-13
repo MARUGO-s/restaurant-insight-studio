@@ -104,7 +104,9 @@ assert.doesNotMatch(html, /同じ店舗として自動でまとめられるレ�
 
 const appSource = fs.readFileSync(path.join(process.cwd(), "src/App.tsx"), "utf8");
 assert.ok(appSource.includes("新しいレポートの統合には OpenAI gpt-6.3-astra を使います。"));
-assert.ok(appSource.includes("GPT-6.3 Astraが最終レポートを作成します。"));
+assert.match(appSource, /const SYNTHESIS_MODELS = \[\s*\{ id: "gpt-6\.3-astra"/);
+assert.ok(appSource.includes('name="synthesisModel"'));
+assert.ok(appSource.includes('useState<SynthesisModel>(SYNTHESIS_MODELS[0].id)'));
 assert.match(appSource, /setMergeOpen\(true\)/);
 assert.doesNotMatch(appSource, /getElementById\("merge-panel"\)/);
 assert.doesNotMatch(appSource, /scrollIntoView/);

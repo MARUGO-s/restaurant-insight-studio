@@ -338,3 +338,36 @@ html{scroll-behavior:smooth;scroll-padding-top:100px}body{min-width:320px}.app-s
   .reference-layout{grid-template-columns:1fr}
   .reference-content{max-height:50vh}
 }
+
+/* New analysis only. Keep all three choices visible in the narrow form. */
+.form-panel .synthesis-picker {
+  min-width: 0; margin: 14px 0 0; padding: 0; border: 0;
+}
+.synthesis-picker legend {
+  margin: 0 0 9px; padding: 0; color: #354b3d; font-size: 13px; font-weight: 700;
+}
+.synthesis-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.form-panel .synthesis-options label {
+  display: grid; grid-template-columns: auto auto; align-items: center; justify-content: center;
+  gap: 3px 5px; padding: 10px 0; margin: 0; border: 1px solid #dfe5de; border-radius: 8px;
+  color: #46564a; cursor: pointer; font-size: 13px;
+}
+.synthesis-picker:enabled .synthesis-options label:hover { border-color: #79947e; }
+.form-panel .synthesis-options label.chosen {
+  color: #284633; background: #eff5ef; border-color: #53805c; box-shadow: inset 0 0 0 .5px #53805c;
+}
+.form-panel .synthesis-options input[type="radio"] {
+  width: 14px; height: 14px; margin: 0; padding: 0; accent-color: #375e42; cursor: inherit; box-shadow: none;
+}
+.form-panel .synthesis-options label:focus-within { outline: 2px solid #375e42; outline-offset: 2px; }
+.synthesis-options small {
+  grid-column: 1 / -1; text-align: center; font-size: 11px; font-weight: 500; color: #626f64;
+}
+.synthesis-picker:disabled .synthesis-options label { cursor: default; }
+.synthesis-price {
+  display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 6px;
+  margin-top: 10px; color: #536556; font-size: 11px; font-variant-numeric: tabular-nums;
+}
+.synthesis-price b { color: #354b3d; white-space: nowrap; }
+.synthesis-picker p { margin: 6px 0 0; color: #677568; font-size: 11px; line-height: 1.65; }
+.report-model { font-size: 12px; font-weight: 600; color: #526755; }

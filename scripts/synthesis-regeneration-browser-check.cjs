@@ -21,8 +21,8 @@ fs.mkdirSync(out, { recursive: true });
         export const displayLoginId=v=>v; export const loginEmailFromId=v=>v;`, loader: 'js' }));
       b.onLoad({ filter: /[/\\]src[/\\]lib[/\\]api\.ts$/ }, () => ({ contents: `
         window.actions=[];
-        window.run={runId:'run-1',startedAt:'2026-01-01T00:00:00Z',storeName:'合成テスト店舗'};
-        window.state={status:'failed',progressStage:'checking',canRegenerateSynthesis:true,synthesisRevision:'response-1',error:'品質検証で停止',jobs:['market','gourmet','social_recent','social_history','synthesis'].map(key=>({key,label:({market:'市場・競合調査',gourmet:'グルメ媒体調査',social_recent:'X調査・最近の体験',social_history:'X調査・過去との比較',synthesis:'反証・総合レポート'})[key],status:key==='synthesis'?'failed':'done',attempts:1,maxAttempts:3}))};
+        window.run={runId:'run-1',startedAt:'2026-01-01T00:00:00Z',storeName:'合成テスト店舗',synthesisModel:'gpt-6.2-sol'};
+        window.state={synthesisModel:'gpt-6.2-sol',status:'failed',progressStage:'checking',canRegenerateSynthesis:true,synthesisRevision:'response-1',error:'品質検証で停止',jobs:['market','gourmet','social_recent','social_history','synthesis'].map(key=>({key,label:({market:'市場・競合調査',gourmet:'グルメ媒体調査',social_recent:'X調査・最近の体験',social_history:'X調査・過去との比較',synthesis:'反証・総合レポート'})[key],status:key==='synthesis'?'failed':'done',attempts:1,maxAttempts:3}))};
         window.paidMode='reject'; window.holdStatus=false;
         export async function invoke(payload){
           window.actions.push(payload);
@@ -56,7 +56,23 @@ fs.mkdirSync(out, { recursive: true });
     await page.goto(origin);
     const paid=page.getByRole('button',{name:'統合だけ作り直す（追加API料金）',exact:true});
     const check=page.getByRole('button',{name:'進行状況を再確認',exact:true});
+    const progress=page.locator('.durable-progress');
+    const assertLockedSol=async()=>{
+      assert.match(await progress.innerText(),/Sol/,'resumed progress identifies the selected model');
+      const radios=page.locator('.synthesis-picker input[type="radio"][name="synthesisModel"]');
+      assert.equal(await radios.count(),3);
+      assert.equal(await radios.evaluateAll(nodes=>nodes.find(node=>node.checked)?.value),'gpt-6.2-sol');
+      assert(await radios.evaluateAll(nodes=>nodes.every(node=>node.matches(':disabled'))),'model choices are locked while a run is active');
+    };
+    const assertNoModelOverride=async()=>{
+      const calls=await page.evaluate(()=>window.actions.filter(x=>['run_status','retry_run','regenerate_synthesis'].includes(x.action)));
+      for(const call of calls){
+        const allowed=call.action==='regenerate_synthesis'?['action','confirmAdditionalCost','expectedRevision','requestId','runId']:['action','runId'];
+        assert.deepEqual(Object.keys(call).sort(),allowed,call.action+' must reuse the saved model without overrides');
+      }
+    };
     await check.waitFor();
+    await assertLockedSol();
     assert.equal(await paid.count(),1,'eligible failed synthesis exposes explicit paid operation');
     assert.equal(await page.getByRole('button',{name:'保存済み応答を再確認（追加生成なし）',exact:true}).count(),1);
     const consent=[];
@@ -102,7 +118,9 @@ fs.mkdirSync(out, { recursive: true });
     await page.evaluate(()=>window.paidMode='reject');
     await paid.click();
     assert.deepEqual((await writes())[1],first,'same saved revision reuses full request after ambiguous error');
+    await assertNoModelOverride();
     await page.reload();await paid.waitFor();
+    await assertLockedSol();
     await paid.click();
     assert.deepEqual((await writes())[0],first,'reload retains operation identity');
     await page.evaluate(()=>window.state.synthesisRevision='response-2');
@@ -155,11 +173,12 @@ fs.mkdirSync(out, { recursive: true });
     assert.equal(await page.evaluate(()=>window.actions.some(x=>x.action==='analyze')),false,'no new full research');
     const stop=page.getByRole('button',{name:'中止してクリア',exact:true});
     const cancelWrites=()=>page.evaluate(()=>window.actions.filter(x=>x.action==='cancel_run'));
-    const progress=page.locator('.durable-progress');
     assert.equal(await stop.count(),1,'failed runs can be cleared permanently');
     await page.evaluate(()=>{window.state.status='running';window.state.jobs[4].status='running';window.state.error='';window.run.startedAt=new Date(Date.now()-120000).toISOString();window.state.startedAt=window.run.startedAt});
     await check.click();await check.waitFor({state:'hidden'});
     await page.getByText('反証を確認し、総合レポートを作成しています').waitFor();
+    await assertLockedSol();
+    await assertNoModelOverride();
     for(const width of [390,768,1440]){
       await page.setViewportSize({width,height:1000});
       assert(await stop.isEnabled());
@@ -186,18 +205,25 @@ fs.mkdirSync(out, { recursive: true });
     assert(await page.locator('form.form-panel .primary-button').isEnabled());
     assert.equal((await cancelWrites()).length,2);
     // Switching accounts while the server is deciding must not clear another run.
-    await page.evaluate(()=>{window.holdStatus=false;window.run={...window.run,kind:'merge',runId:'merge-1'};window.changeUser('user-d')});
+    await page.evaluate(()=>{
+      window.holdStatus=false;
+      window.run={...window.run,kind:'merge',runId:'merge-1'};
+      delete window.run.synthesisModel;delete window.state.synthesisModel;
+      window.changeUser('user-d');
+    });
     await page.getByText('統合が未完了です').waitFor();
     await stop.click();
     await page.waitForFunction(()=>window.actions.filter(a=>a.action==='cancel_run').length===3,null,{timeout:2500});
     await page.evaluate(()=>{
-      window.reports=[{id:'saved',storeName:'保存済み店舗',storeUrl:'https://example.test',groupName:null,createdAt:window.run.startedAt,agents:[],critique:'',critiqueSources:[],report:'保存済み',reportSources:[],followups:[]}];
+      window.reports=[{id:'saved',synthesisModel:'gpt-6.1-terra',storeName:'保存済み店舗',storeUrl:'https://example.test',groupName:null,createdAt:window.run.startedAt,agents:[],critique:'',critiqueSources:[],report:'保存済み',reportSources:[],followups:[]}];
       window.oldCancel=window.finishCancel;window.run={...window.run,runId:'merge-2'};window.changeUser('user-e');
     });
     await page.waitForFunction(()=>window.actions.some(a=>a.action==='run_status' && a.runId==='merge-2'));
     await page.evaluate(()=>window.oldCancel('cancelled'));
     await page.getByText('統合が未完了です').waitFor();
     assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('restaurantInsightActiveRun:user-e')).runId),'merge-2');
+    assert.match(await page.locator('.report-model').innerText(),/Terra/);
+    assert.doesNotMatch(await progress.innerText(),/Sol|Terra/);
     const form=page.locator('.question-form'),send=form.locator('button');
     const questions=()=>page.evaluate(()=>window.actions.filter(a=>a.action==='question'));
     await form.locator('input').fill('優先順位は？');assert(await send.isEnabled());
@@ -224,7 +250,7 @@ fs.mkdirSync(out, { recursive: true });
     assert.equal((await cancelWrites()).length,4,'remote cancellation does not send another write');
     assert.equal(await page.evaluate(()=>window.actions.some(a=>['analyze','merge_reports','merge_selected_hermes_v1'].includes(a.action))),false);
     assert.deepEqual(errors,[]);assert.deepEqual(blocked,[]);
-    const result={passed:true,checks:['stop during polling, decline and duplicate','unknown receipt, draft and stale poll','merge stop, account change, completion wins and remote cancellation','paid question blocked during stop and sent once after completion','actual App consent/cancel','synchronous duplicate and overlapping action guards','unknown response and reload UUID reuse','completed revision rotation','account isolation and stale reply','draft preservation','capability/revision gating','ordinary retry payload unchanged','post-write status polling without auto-regeneration','storage failure closed','390/768/1440px bounds'],realBusinessRequests:0};
+    const result={passed:true,checks:['resumed Sol progress and locked model choices','no model override on status, retry or regeneration','stop during polling, decline and duplicate','unknown receipt, draft and stale poll','merge stop, account change, completion wins and remote cancellation','paid question blocked during stop and sent once after completion','actual App consent/cancel','synchronous duplicate and overlapping action guards','unknown response and reload UUID reuse','completed revision rotation','account isolation and stale reply','draft preservation','capability/revision gating','ordinary retry payload unchanged','post-write status polling without auto-regeneration','storage failure closed','390/768/1440px bounds'],realBusinessRequests:0};
     fs.writeFileSync(path.join(out,'synthesis-ui-result.json'),JSON.stringify(result,null,2));
     console.log(JSON.stringify(result));
   } finally {if(browser)await browser.close();await new Promise(resolve=>server.close(resolve))}

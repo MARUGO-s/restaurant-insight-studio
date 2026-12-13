@@ -231,27 +231,28 @@ Deno.test("provider, parse and early EOF failures have distinct diagnostics with
   }
 });
 
-Deno.test("Astra and historical Terra cost snapshots use their own token, cache, and Web Search rates", async (t) => {
+Deno.test("Astra, Sol and Terra cost snapshots use their own token, cache, and Web Search rates", async (t) => {
   const usage = { input_tokens: 1500, input_tokens_details: { cached_tokens: 500, cache_write_tokens: 250 },
     output_tokens: 90, web_search: { num_requests: 2 } };
-  for (const model of ["gpt-6.2-astra", "gpt-6.3-astra"]) await t.step(model, () => {
-    const astra = readUsage("OpenAI", model, { usage });
-    assert.equal(astra.measurementStatus, "complete");
-    assert.deepEqual(astra.rates, { input_usd_per_million: 8, cached_input_usd_per_million: 0.4, cache_write_usd_per_million: 10,
-      output_usd_per_million: 40, web_search_usd_per_call: 0.01 });
-    assert.ok(astra.cost !== null && Math.abs(astra.cost - 0.0323) < 1e-10);
-
-    const terra = readUsage("OpenAI", "gpt-6.1-terra", { usage });
-    assert.equal(terra.measurementStatus, "complete");
-    assert.deepEqual(terra.rates, { input_usd_per_million: 1, cached_input_usd_per_million: 0.05, cache_write_usd_per_million: 1.25,
-      output_usd_per_million: 5, web_search_usd_per_call: 0.01 });
-    assert.ok(terra.cost !== null && Math.abs(terra.cost - 0.0215375) < 1e-10);
+  const cases = [
+    { model: "gpt-6.2-astra", input: 8, cached: 0.4, write: 10, output: 40, cost: 0.0323, longCost: 4.370816 },
+    { model: "gpt-6.3-astra", input: 8, cached: 0.4, write: 10, output: 40, cost: 0.0323, longCost: 4.370816 },
+    { model: "gpt-6.2-sol", input: 2, cached: 0.1, write: 2.5, output: 10, cost: 0.023075, longCost: 1.107704 },
+    { model: "gpt-6.1-terra", input: 1, cached: 0.05, write: 1.25, output: 5, cost: 0.0215375, longCost: 0.563852 },
+  ];
+  for (const { model, input, cached, write, output, cost, longCost } of cases) await t.step(model, () => {
+    const standard = readUsage("OpenAI", model, { usage });
+    assert.equal(standard.measurementStatus, "complete");
+    assert.deepEqual(standard.rates, { input_usd_per_million: input, cached_input_usd_per_million: cached, cache_write_usd_per_million: write,
+      output_usd_per_million: output, web_search_usd_per_call: 0.01 });
+    assert.ok(standard.cost !== null && Math.abs(standard.cost - cost) < 1e-10);
 
     const boundary = readUsage("OpenAI", model, { usage: { ...usage, input_tokens: 272_000 } });
-    assert.deepEqual(boundary.rates, astra.rates);
+    assert.deepEqual(boundary.rates, standard.rates);
     const long = readUsage("OpenAI", model, { usage: { ...usage, input_tokens: 272_001 } });
-    assert.deepEqual(long.rates, { input_usd_per_million: 16, cached_input_usd_per_million: 0.8, cache_write_usd_per_million: 20,
-      output_usd_per_million: 60, web_search_usd_per_call: 0.01 });
-    assert.ok(long.cost !== null && Math.abs(long.cost - 4.370816) < 1e-10);
+    assert.deepEqual(long.rates, { input_usd_per_million: input * 2, cached_input_usd_per_million: cached * 2, cache_write_usd_per_million: write * 2,
+      output_usd_per_million: output * 1.5, web_search_usd_per_call: 0.01 });
+    assert.ok(long.cost !== null && Math.abs(long.cost - longCost) < 1e-10);
   });
+  assert.equal(readUsage("OpenAI", "unknown-model", { usage }).cost, null);
 });

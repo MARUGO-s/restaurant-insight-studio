@@ -15,8 +15,8 @@ fs.mkdirSync(out, { recursive: true });
       import App from './src/App'; import {STORE_CATALOG} from './src/StoreNameInput';
       window.catalog=STORE_CATALOG; window.actions=[];
       createRoot(document.getElementById('root')).render(<App/>);`, resolveDir: root, loader: 'tsx' },
-    bundle: true, write: false, format: 'iife', jsx: 'automatic',
-    define: { 'process.env.NODE_ENV': '"production"' },
+    bundle: true, write: false, outdir: out, format: 'iife', jsx: 'automatic',
+    define: { 'import.meta.env.BASE_URL': '"/"', 'process.env.NODE_ENV': '"production"' },
     plugins: [{ name: 'no-business-io', setup(b) {
       b.onLoad({ filter: /[/\\]src[/\\]lib[/\\]supabase\.ts$/ }, () => ({ contents: `
         const session={user:{id:'synthetic-store-qa',email:'synthetic@example.test'}};
@@ -35,7 +35,7 @@ fs.mkdirSync(out, { recursive: true });
     } }],
   });
   const script = build.outputFiles[0].text;
-  const css = fs.readFileSync(path.join(root, 'src/style.css'), 'utf8').replace(/^@import[^\n]*\n/gm, '');
+  const css = (build.outputFiles.find(f => f.path.endsWith('.css'))?.text || '') + fs.readFileSync(path.join(root, 'src/style.css'), 'utf8').replace(/^@import[^\n]*\n/gm, '');
   const html = '<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>' + css + '</style><div id="root"></div><script src="/app.js"></script></html>';
   const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', req.url === '/app.js' ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8');
@@ -100,6 +100,16 @@ fs.mkdirSync(out, { recursive: true });
     assert.equal(await hotpepper.inputValue(), 'https://example.test/other-medium');
     assert.equal(await other.inputValue(), 'https://example.test/custom');
     assert.equal(await page.evaluate(() => window.actions.filter(x => x.action === 'analyze').length), 0);
+    const picker = page.getByRole('group', { name: '反証・総合レポートのAI' });
+    const models = picker.getByRole('radio');
+    const price = picker.locator('.synthesis-price');
+    assert.equal(await models.count(), 3);
+    assert.equal(await picker.getByRole('radio', { name: /Astra/ }).isChecked(), true);
+    assert.match(await price.textContent(), /入力 \$8 · 出力 \$40/);
+    await models.nth(0).press('ArrowRight');
+    assert.equal(await picker.getByRole('radio', { name: /Sol/ }).isChecked(), true);
+    assert.match(await price.textContent(), /入力 \$2 · 出力 \$10/);
+    assert.equal(await page.evaluate(() => window.actions.filter(x => x.action === 'analyze').length), 0);
     await mapCheck.click();
     await tabelogCheck.click();
     await select('マルゴ グランデ');
@@ -109,6 +119,7 @@ fs.mkdirSync(out, { recursive: true });
     await page.locator('form .primary-button').click();
     await page.waitForFunction(() => window.actions.some(x => x.action === 'analyze'));
     const offPayload = await page.evaluate(() => window.actions.find(x => x.action === 'analyze'));
+    assert.equal(offPayload.synthesisModel, 'gpt-6.2-sol');
     assert.ok(!offPayload.selectedSites.some(x => ['google_maps', 'tabelog'].includes(x.id)));
     await mapCheck.click();
     await tabelogCheck.click();
@@ -123,9 +134,12 @@ fs.mkdirSync(out, { recursive: true });
     assert.equal(await maps.inputValue(), 'https://www.google.com/maps?cid=123456');
     await combo.fill('一覧外 合成試験店舗');
     await combo.press('Escape');
+    await picker.getByText('Terra', { exact: true }).click();
+    assert.match(await price.textContent(), /入力 \$1 · 出力 \$5/);
     await page.locator('form .primary-button').click();
     await page.waitForFunction(() => window.actions.filter(x => x.action === 'analyze').length === 2);
     const payload = await page.evaluate(() => window.actions.filter(x => x.action === 'analyze')[1]);
+    assert.equal(payload.synthesisModel, 'gpt-6.1-terra');
     assert.equal(payload.storeName, '一覧外 合成試験店舗');
     assert.equal(payload.storeUrl, 'https://example.test/manual');
     assert.equal(payload.groupName, '保持確認グループ');
@@ -139,14 +153,16 @@ fs.mkdirSync(out, { recursive: true });
     await combo.press('Enter');
     assert.equal(await maps.inputValue(), initial.googleMapsUrl);
     assert.equal(await page.evaluate(() => window.actions.filter(x => x.action === 'analyze').length), 2);
-    for (const width of [390, 768, 1440]) {
+    for (const width of [320, 390, 768, 1440]) {
       await page.setViewportSize({ width, height: 1000 });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      assert.ok(await picker.evaluate(el => el.scrollWidth <= el.clientWidth));
+      await picker.screenshot({ path: path.join(out, 'model-' + width + '.png') });
       await page.screenshot({ path: path.join(out, `actual-app-${width}.png`), fullPage: true });
     }
     assert.deepEqual(errors, []);
     assert.deepEqual(blocked, []);
-    const result = { passed: true, stores: catalog.length, checks: ['actual App initial URLs', '23 store URL triples', 'Maps and Tabelog OFF retained and excluded from payload', 'other inputs retained', 'free input and exact-name typing retain manual URLs', 'mock submission', 'draft retained on error', 'keyboard selection', 'no accidental analysis', '390/768/1440px bounds'], realBusinessRequests: 0 };
+    const result = { passed: true, stores: catalog.length, checks: ['actual App initial URLs', '23 store URL triples', 'Maps and Tabelog OFF retained and excluded from payload', 'other inputs retained', 'free input and exact-name typing retain manual URLs', 'mock submission', 'draft retained on error', 'keyboard selection', 'no accidental analysis', 'Astra default, Sol and Terra prices and requests', '320/390/768/1440px bounds'], realBusinessRequests: 0 };
     fs.writeFileSync(path.join(out, 'actual-app-result.json'), JSON.stringify(result, null, 2));
     console.log(JSON.stringify(result));
   } finally {

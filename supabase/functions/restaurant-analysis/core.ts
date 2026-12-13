@@ -255,17 +255,18 @@ function readUsage(provider: string, model: string, data: any, pricingDate = pri
   const normalized = { input_tokens: inputTokens, cached_input_tokens: cachedInputTokens, cache_write_tokens: cacheWriteTokens, output_tokens: outputTokens, web_search_calls: webSearchCalls, google_search_queries: googleSearchQueries, x_posts_fetched: xPostsFetched, x_users_fetched: xUsersFetched };
   const id = model.toLowerCase();
   const isAstra = id.startsWith("gpt-6.2-astra") || id.startsWith("gpt-6.3-astra");
+  const isSol = id.startsWith("gpt-6.2-sol");
   let rates: Record<string, number> = {}, cost: number | null = null;
-  if (provider === "OpenAI" && (isAstra || id.startsWith("gpt-6.1-terra"))) {
+  if (provider === "OpenAI" && (isAstra || isSol || id.startsWith("gpt-6.1-terra"))) {
     const longContext = (inputTokens ?? 0) > 272_000;
     const inputFactor = longContext ? 2 : 1;
-    const baseInputRate = isAstra ? 8 : 1;
+    const baseInputRate = isAstra ? 8 : isSol ? 2 : 1;
     const inputRate = baseInputRate * inputFactor;
     rates = {
       input_usd_per_million: inputRate,
       cached_input_usd_per_million: inputRate * 0.05,
       cache_write_usd_per_million: inputRate * 1.25,
-      output_usd_per_million: (isAstra ? 40 : 5) * (longContext ? 1.5 : 1),
+      output_usd_per_million: baseInputRate * 5 * (longContext ? 1.5 : 1),
       web_search_usd_per_call: 0.01,
     };
   } else if (provider === "Google Gemini" && id.startsWith("gemini-3.8-flash")) {
@@ -758,9 +759,12 @@ function canReadReport(row: any, userId: string) {
   return !!row && (row.user_id === userId || isCheckerReport(row));
 }
 function dbReport(row: any, followups: any[] = []) {
+  const parsed = parseStoredReport(row);
+  const synthesisModel = (row.source ?? "insight_studio") === "insight_studio" ? synthesisModelId(parsed?.qualityGate?.model) : undefined;
   return {
+    ...(synthesisModel ? { synthesisModel } : {}),
     id: row.id, runId: row.run_id ?? null, storeName: row.store_name, storeUrl: row.store_url, groupName: row.group_name,
-    selectedSites: row.selected_sites, researchFocus: savedResearchFocus(row.report), createdAt: row.created_at, deletedAt: row.deleted_at ?? null, agents: row.agents ?? [],
+    selectedSites: row.selected_sites, researchFocus: savedResearchFocus(parsed), createdAt: row.created_at, deletedAt: row.deleted_at ?? null, agents: row.agents ?? [],
     critique: row.critique ?? "", critiqueSources: row.critique_sources ?? [], report: row.report ?? "",
     reportSources: row.report_sources ?? [], followups: followups.map((item) => ({ question: item.question, answer: item.answer, sources: item.sources, at: item.created_at })),
     source: row.source ?? "insight_studio", sourceUrl: row.source_url ?? null, shared: isCheckerReport(row),
@@ -971,7 +975,7 @@ async function savedSynthesis(meter: MeterContext, saved: any): Promise<Synthesi
   // A completed paid attempt may never fall through to a new generation because
   // a checkpoint, parse, source check or finish-RPC failed later.
   let query = meter.costDb.from("restaurant_insight_cost_events")
-    .select("id,provider,request_status,request_metadata").eq("user_id", meter.userId).eq("run_id", meter.runId)
+    .select("id,provider,model,request_status,request_metadata").eq("user_id", meter.userId).eq("run_id", meter.runId)
     .eq("job_id", meter.jobId).eq("operation", "fact_check_synthesis");
   // An authorized generation has an atomic one-attempt index. Read its entire
   // history, including unknown/failed attempts; older generations remain billed.
@@ -983,13 +987,14 @@ async function savedSynthesis(meter: MeterContext, saved: any): Promise<Synthesi
   const matches = (c: any) => c.request_status === "succeeded" && !!(draft?.costId || draft?.responseId)
     && (saved?.sourceRecovery?.status !== "needs_review" || !c.request_metadata?.synthesis_background || !!(draft?.costId && draft.responseId))
     && (!draft?.costId || c.id === draft.costId) && (!draft?.responseId || c.request_metadata?.provider_response_id === draft.responseId);
-  if (draft && completed.some(matches)) return draft;
+  const matched = completed.find(matches);
+  if (draft && matched) return matched.model ? { ...draft, model: matched.model } : draft;
   // Legacy checkpoints lacked responseStatus/costId; only accept their answer
   // when the actual provider response ID matches a completed, metered attempt.
   if (!draft && saved?.responseStatus === undefined && saved?.provider === "OpenAI" && typeof saved.text === "string" && saved.text.trim()
     && Array.isArray(saved.toolSources) && saved.toolSources.every((s: unknown) => typeof s === "string") && typeof saved.responseId === "string") {
     const cost = completed.find((c: any) => c.request_status === "succeeded" && c.request_metadata?.provider_response_id === saved.responseId);
-    if (cost) return { version: 1, ...((saved.requiredReportVersion === 3 || regenerationId) ? { requiredReportVersion: 3 as const } : {}), text: saved.text, toolSources: saved.toolSources, costId: cost.id, responseId: saved.responseId, responseStatus: "completed" };
+    if (cost) return { version: 1, ...(cost.model ? { model: cost.model } : {}), ...((saved.requiredReportVersion === 3 || regenerationId) ? { requiredReportVersion: 3 as const } : {}), text: saved.text, toolSources: saved.toolSources, costId: cost.id, responseId: saved.responseId, responseStatus: "completed" };
   }
   if (draft || completed.length || (regenerationId && costs?.length) || saved?.sourceRecovery?.status === "needs_review") {
     throw new NonBillableSynthesisError("完成済み応答と保存記録を照合できないため、確認を保留しました。", { sourceRecovery: { version: 1, status: "needs_review", reason: "completed_draft_not_recoverable" } });
@@ -1156,6 +1161,9 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   if (integrated.requiredReportVersion === 3) qualityGate = { ...qualityGate, version: 3,
     checks: [...qualityGate.checks as string[], "claim_reviews"],
     limitation: "出典URLの追跡と審査構造を検査。原資料との意味一致・主張の網羅性・因果関係を機械的に証明するものではありません。" };
+  // Derive provenance from the metered response, never from generated report text.
+  const model = integrated.model ?? input.synthesisModel;
+  if (model) qualityGate.model = model;
   if (quotationRecovery) qualityGate.claimQuotationRecovery = { version: 1,
     status: quotationRecovery.corrections.length ? "recovered" : "unchanged", originalSha256: originalHash,
     corrections: quotationRecovery.corrections, additionalGenerations: 0 };
@@ -1188,6 +1196,25 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
 }
 const OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
 const SYNTHESIS_MODEL = "gpt-6.3-astra";
+const SYNTHESIS_MODELS = [SYNTHESIS_MODEL, "gpt-6.2-sol", "gpt-6.1-terra"] as const;
+
+// The queue owns this choice. Only an omitted selection (older clients/runs)
+// takes the default. Merge jobs never inherit a source report's model.
+function normalizeSynthesisModel(value: unknown) {
+  if (value === undefined) return SYNTHESIS_MODEL;
+  const model = SYNTHESIS_MODELS.find(id => id === value);
+  if (!model) throw new InvalidSynthesisModelError("反証・総合レポートのAIモデルが不正です。");
+  return model;
+}
+class InvalidSynthesisModelError extends Error {}
+function synthesisModelFor(input: { mode?: string; synthesisModel?: unknown }) {
+  return input.mode === "merge" ? SYNTHESIS_MODEL : normalizeSynthesisModel(input.synthesisModel);
+}
+function synthesisModelId(value: unknown) {
+  // Responses and metering can carry a dated snapshot of the requested alias.
+  return SYNTHESIS_MODELS.find(id => value === id || (typeof value === "string" && value.startsWith(id + "-")));
+}
+
 const SYNTHESIS_SOURCES = "web_search_call.action.sources";
 const MAX_SYNTHESIS_CONTINUATIONS = 3;
 const SYNTHESIS_OUTPUT_TOKENS = 64_000;
@@ -1223,11 +1250,12 @@ function synthesisPayload(input: any, agents: Agent[], repairFeedback: string, c
   ] : initialPrompt;
   // Preserve the cache policy of continuations which may still be able to
   // reuse an existing prefix, including answers started before this release.
-  return { model: SYNTHESIS_MODEL, ...(!continuation ? SINGLE_USE_INPUT : {}), reasoning: { effort: continuation && input.mode === "merge" ? "low" : "medium" }, input: messages,
+  return { model: synthesisModelFor(input), ...(!continuation ? SINGLE_USE_INPUT : {}), reasoning: { effort: continuation && input.mode === "merge" ? "low" : "medium" }, input: messages,
     tools: [{ type: "web_search" }], include: [SYNTHESIS_SOURCES], max_output_tokens: SYNTHESIS_OUTPUT_TOKENS };
 }
 
 async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterContext, repairFeedback: string, savedOutput: any): Promise<SynthesisDraft | null> {
+  const requestedModel = synthesisModelFor(input);
   // A saved-answer review is local, including when the ledger is unavailable
   // or mismatched. Never fall back to polling, continuation or a fresh POST.
   if (input.mode !== "merge" && savedOutput.sourceRecovery?.status === "needs_review") {
@@ -1266,6 +1294,9 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
   const previousCap = prior?.request_status === "failed" && priorStatus === "incomplete" && priorMetadata.incomplete_reason === "max_output_tokens";
   const resumeCap = continuation !== null && previousCap && continuation.costId === prior.id && continuation.responseId === priorResponseId;
   const terminalFailure = ["failed", "cancelled"].includes(priorStatus) || priorMetadata.request_phase === "rejected";
+  if (resumeCap && input.mode !== "merge" && input.synthesisModel !== undefined && synthesisModelId(prior.model) !== requestedModel) {
+    throw continuationUnavailable();
+  }
   if (resumeCap && (continuation.count > MAX_SYNTHESIS_CONTINUATIONS || !continuation.text.trim()
     || savedOutput.stoppedContinuationId === priorResponseId)) {
     throw new NonBillableSynthesisError("本文の重複・進展なし、または続きの回数上限のため追加生成しません。", { backgroundSynthesisPending: false });
@@ -1281,8 +1312,8 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
   const draft = synthesisDraft(savedOutput);
   if (!submitting && priorStatus === "completed" && prior.request_status === "succeeded"
     && draft && draft.costId === costId && draft.responseId === responseId) {
-    // A completed merge may predate the current default. Trust its matching ledger row.
-    return input.mode === "merge" ? { ...draft, model: prior.model } : draft;
+    // A completed request may predate the current default. Trust its matching ledger row.
+    return prior.model ? { ...draft, model: prior.model } : draft;
   }
   if (terminalFailure || (priorStatus === "incomplete" && (regenerationId || !previousCap))) {
     throw new NonBillableSynthesisError(`OpenAIの統合応答が完了しませんでした（${priorMetadata.incomplete_reason || priorStatus || "failed"}）。`, { backgroundSynthesisPending: false });
@@ -1298,7 +1329,7 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
   const key = env("OPENAI_API_KEY");
   if (!key) throw new NonBillableSynthesisError("OpenAI APIキーが未設定です。", { backgroundSynthesisPending: false });
   const costMeter = submitting ? meter : { ...meter, attempt: prior.attempt_number };
-  const requestModel = submitting ? SYNTHESIS_MODEL : prior.model;
+  const requestModel = submitting ? requestedModel : prior.model;
   const metadata = { ...(meter.researchMetadata ?? {}), synthesis_background: true, ...(continuationOf ? { synthesis_continuation_of: continuationOf } : {}) };
   let extendedQuotes = !previous;
   if (submitting && input.mode !== "merge") {
@@ -1373,7 +1404,7 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
   }
   if (capped) {
     if (regenerationId) {
-      throw new NonBillableSynthesisError("Astraが出力上限に達しました。重複生成を防ぐため自動で再送しません。", { backgroundSynthesisPending: false });
+      throw new NonBillableSynthesisError("総合レポートの出力が上限に達しました。重複生成を防ぐため自動で再送しません。", { backgroundSynthesisPending: false });
     }
     const count = collected?.count ?? ((previous?.count ?? 0) + 1);
     const noProgress = !collected && (!fragment.trim() || previous?.text.includes(fragment.trim()));
@@ -1386,12 +1417,12 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
     if (stop) {
       throw new NonBillableSynthesisError("本文の重複・進展なし、または続きの回数上限のため追加生成しません。", checkpoint);
     }
-    throw new Error("Astraが出力上限に達しました。作成済みの本文を保存しました。");
+    throw new Error("総合レポートの出力が上限に達しました。作成済みの本文を保存しました。");
   }
   if (failed) throw new NonBillableSynthesisError(`OpenAIの統合応答が完了しませんでした（${incompleteReason || data.status}）。`, { backgroundSynthesisPending: false });
   const completed = synthesisDraft({ text, toolSources, costId, responseId: data.id, responseStatus: data.status, requiredReportVersion: 3 });
   if (!completed) throw new NonBillableSynthesisError("OpenAIの完了済み統合応答に本文がありませんでした。", { backgroundSynthesisPending: false });
-  return input.mode === "merge" ? { ...completed, model: data.model ?? requestModel } : completed;
+  return { ...completed, model: data.model ?? requestModel };
 }
 
 async function synthesize(input: any, agents: Agent[], meter: MeterContext, repairFeedback = "", savedOutput: any = {}) {
@@ -1732,6 +1763,7 @@ async function queueAnalysis(db: any, userId: string, input: any) {
   if (!storeName || !["http:", "https:"].includes(parsed.protocol)) throw new Error("店舗名とhttp(s)のURLを入力してください");
   const selectedSites = normalizeSites(input.selectedSites);
   const researchFocus = normalizeResearchFocus(input.researchFocus);
+  const synthesisModel = normalizeSynthesisModel(input.synthesisModel);
   const references = await loadReferenceFilesForRun(db, selectedSites.map((site) => site.id));
   if (!env("OPENAI_API_KEY") || !env("GEMINI_API_KEY") || !env("XAI_API_KEY")) throw new Error("OpenAI・Gemini・xAIの3社のAPIキーを設定してください");
   const cutoff = new Date(Date.now() - 60 * 60_000).toISOString();
@@ -1739,7 +1771,7 @@ async function queueAnalysis(db: any, userId: string, input: any) {
   if (countError) throw countError;
   if ((count ?? 0) >= 10) throw new Error("分析は1時間あたり10回までです。時間をおいてからお試しください。");
   // Queue creation is a transaction: no run can be left without its jobs.
-  return await rpc(db, "restaurant_insight_queue_run", { p_user_id: userId, p_input: { storeName, storeUrl, groupName, selectedSites, ...(researchFocus ? { researchFocus } : {}), ...references } });
+  return await rpc(db, "restaurant_insight_queue_run", { p_user_id: userId, p_input: { storeName, storeUrl, groupName, selectedSites, synthesisModel, ...(researchFocus ? { researchFocus } : {}), ...references } });
 }
 async function getRunStatus(db: any, userId: string, runId: string) {
   if (!/^[0-9a-f-]{36}$/i.test(runId)) throw new Error("分析IDが不正です");
@@ -1756,6 +1788,7 @@ async function getRunStatus(db: any, userId: string, runId: string) {
     && synthesis.output?.sourceRecovery?.status === "needs_review" && typeof revision === "string" && !!revision.trim()
     && jobs.filter((j: any) => j.job_key !== "synthesis" && j.status === "done").length === 4;
   const progress = { canRegenerateSynthesis: false, synthesisRevision: null as string | null, startedAt: run.started_at, deadlineAt: run.deadline_at,
+    synthesisModel: run.input?.mode === "merge" ? undefined : synthesisModelId(run.input?.synthesisModel),
     researchFocus: normalizeResearchFocus(run.input?.researchFocus), jobs: (jobs ?? []).map((j: any) => {
       const continuation = j.job_key === "synthesis" && !j.output?.regenerationId ? synthesisContinuation(j.output) : null;
       return { key: j.job_key, label: JOB_LABELS[j.job_key],
@@ -1896,7 +1929,7 @@ async function executeJob(db: any, job: any, run: any) {
   } catch (error) {
     await rpc(db, "restaurant_insight_finish_job", { p_job_id: job.id, p_lease_token: job.lease_token,
       p_output: error instanceof NonBillableSynthesisError ? error.checkpoint : completedSpecialist,
-      p_error: clean(error instanceof Error ? error.message : error, 1500), p_retryable: !regenerationId && !(error instanceof NonBillableSynthesisError) });
+      p_error: clean(error instanceof Error ? error.message : error, 1500), p_retryable: !regenerationId && !(error instanceof NonBillableSynthesisError || error instanceof InvalidSynthesisModelError) });
   }
   // Cron is the authoritative recovery path; fast dispatch reduces the wait between healthy stages.
   await rpc(db, "restaurant_insight_dispatch_jobs");
@@ -2058,7 +2091,8 @@ export async function handleApi(req: Request) {
     if (input.action === "active_run") {
       const { data: run, error } = await db.from("restaurant_insight_runs").select("id,started_at,input").eq("user_id", userId).eq("status", "running").order("started_at", { ascending: false }).limit(1).maybeSingle();
       if (error) throw error;
-      return json({ run: run ? { runId: run.id, startedAt: run.started_at, storeName: run.input?.storeName ?? "店舗分析", researchFocus: normalizeResearchFocus(run.input?.researchFocus), kind: run.input?.mode === "merge" ? "merge" : "analyze" } : null });
+      return json({ run: run ? { runId: run.id, startedAt: run.started_at, storeName: run.input?.storeName ?? "店舗分析",
+        synthesisModel: run.input?.mode === "merge" ? undefined : synthesisModelId(run.input?.synthesisModel), researchFocus: normalizeResearchFocus(run.input?.researchFocus), kind: run.input?.mode === "merge" ? "merge" : "analyze" } : null });
     }
     if (input.action === "list") {
       const [{ data: ownRows, error: ownError }, { data: sharedRows, error: sharedError }] = await Promise.all([

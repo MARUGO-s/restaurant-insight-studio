@@ -86,7 +86,7 @@ function fakeDatabase(initial: Record<string, any>[] = [], jobs = research, inpu
     }, { ...run, input }),
     executeMarket: () => executeJob(db, {
       id: "test-market-job", job_key: "market", attempts: 1, max_attempts: 3, lease_token: "test-lease", output: {},
-    }, run),
+    }, { ...run, input }),
   };
 }
 
@@ -774,8 +774,9 @@ Deno.test("unknown historical Astra 6.2 without response ID cannot buy a new Ast
   });
 });
 
-Deno.test("market research keeps using Terra and its own cost operation", async () => {
-  const d = fakeDatabase();
+Deno.test("market research keeps using Terra and its own cost operation when synthesis uses Sol", async () => {
+  const input = { ...qualityInput, synthesisModel: "gpt-6.2-sol" };
+  const d = fakeDatabase([], research, input);
   await withProvider(async (_target, init) => {
     const payload = JSON.parse(String(init?.body));
     assert.equal(payload.model, historicalModel);
@@ -1070,5 +1071,112 @@ Deno.test("Astra expands a URL-adjacent quote across a continuation without a se
     await d.execute(3);
     assert.equal(posts, 2);
     assert.equal(d.costs.length, 2);
+  });
+});
+
+Deno.test("selected synthesis model survives reservation, polling, capped continuation and free replay", async t => {
+  const ids = [responseId, "resp_selected_continuation"];
+  const report = withIntegrityReviews(qualityReport(), [market, gourmet, social]);
+  const whole = JSON.stringify({ critique: "調査範囲を照合。", report });
+  const cut = whole.indexOf('"report"');
+  for (const selected of [undefined, synthesisModel, "gpt-6.2-sol", historicalModel]) {
+    await t.step(selected ?? "old run defaults to Astra", async () => {
+      const expected = selected ?? synthesisModel;
+      const input = selected === undefined ? qualityInput : { ...qualityInput, synthesisModel: selected };
+      const d = fakeDatabase([], research, input);
+      const requests: string[] = [], posts: Record<string, any>[] = [], reservations: unknown[] = [];
+      await withProvider(async (target, init) => {
+        const url = new URL(String(target));
+        requests.push((init?.method ?? "GET") + " " + url.pathname);
+        if (init?.method === "POST") {
+          const cost = d.costs.at(-1);
+          reservations.push([cost?.model, cost?.request_status, cost?.request_metadata.request_phase]);
+          posts.push(JSON.parse(String(init.body)));
+          return Response.json({ id: ids[posts.length - 1], status: "queued" });
+        }
+        const first = url.pathname.endsWith("/" + ids[0]);
+        const segment = first
+          ? providerSegment(ids[0], "incomplete", whole.slice(0, cut), toolSource, "max_output_tokens")
+          : providerSegment(ids[1], "completed", whole.slice(cut));
+        const data = await segment.json();
+        if (first) data.model = expected;
+        else delete data.model; // A poll without model metadata must use its reserved model.
+        return Response.json(data);
+      }, async () => {
+        for (const [i, id] of ids.entries()) {
+          await d.execute(i + 1);
+          assert.equal(posts.length, i + 1);
+          const payload = posts[i];
+          assert.equal(payload.model, expected);
+          assert.deepEqual(payload.reasoning, { effort: "medium" });
+          assert.equal(payload.max_output_tokens, 64_000);
+          assert.deepEqual(payload.tools, [{ type: "web_search" }]);
+          assert.deepEqual(payload.include, ["web_search_call.action.sources"]);
+          assert.equal(payload.background, true);
+          assert.equal(payload.store, true);
+          assert.deepEqual(reservations[i], [expected, "unknown", "sent"]);
+          assert.equal(d.costs[i].model, expected);
+          assert.equal(d.costs[i].request_metadata.provider_response_id, id);
+          await d.execute(i + 1);
+          assert.equal(d.costs[i].model, expected);
+          assert.equal(d.costs[i].request_status, i === 0 ? "failed" : "succeeded");
+          assert.equal(d.costs[i].measurement_status, "complete");
+          assert.ok(d.costs[i].list_price_usd > 0);
+          if (i === 0) assert.equal(d.saved.synthesisContinuation.text, whole.slice(0, cut));
+        }
+        const settled = structuredClone(d.costs);
+        assert.equal(settled.length, 2);
+        assert.equal(settled[1].request_metadata.synthesis_continuation_of, ids[0]);
+        assert.equal(d.saved.synthesisDraft.text, whole);
+        assert.equal(JSON.parse(d.saved.report_row.report).qualityGate.model, expected);
+        await d.execute(3);
+        const finish = d.calls.filter(c => c.name === "restaurant_insight_finish_job").at(-1)!.args;
+        assert.equal(finish.p_error, null);
+        assert.equal(JSON.parse(finish.p_output.report_row.report).qualityGate.model, expected);
+        assert.deepEqual(requests, ids.flatMap(id => ["POST /v1/responses", "GET /v1/responses/" + id]));
+        assert.deepEqual(d.costs, settled);
+      });
+    });
+  }
+});
+
+Deno.test("unsupported synthesis model values cannot reserve or dispatch a generation", async t => {
+  for (const value of ["gpt-6.2-astra", "gpt-6.2-sol ", "GPT-6.1-TERRA", "", null, [synthesisModel], { model: synthesisModel }]) {
+    await t.step(JSON.stringify(value), async () => {
+      const input = { ...qualityInput, synthesisModel: value };
+      const d = fakeDatabase([], research, input);
+      let fetches = 0;
+      await withProvider(async () => { fetches++; throw new Error("unexpected provider call"); }, async () => {
+        await d.execute(1);
+        assert.equal(fetches, 0);
+        assert.deepEqual(d.costs, []);
+        assert.equal(d.saved.report_row, undefined);
+        const finish = d.calls.find(c => c.name === "restaurant_insight_finish_job");
+        assert.ok(finish?.args.p_error);
+        assert.equal(finish.args.p_retryable, false);
+      });
+    });
+  }
+});
+
+Deno.test("a continuation never buys another generation when the metered model differs from the selected model", async () => {
+  const input = { ...qualityInput, synthesisModel: "gpt-6.2-sol" };
+  const d = fakeDatabase([], research, input);
+  let posts = 0;
+  await withProvider(async (_, init) => {
+    posts++;
+    assert.equal(JSON.parse(String(init?.body)).model, input.synthesisModel);
+    // Simulate a response record for Astra, inconsistent with the queued choice.
+    return providerSegment(responseId, "incomplete", '{"critique":"途中",', undefined, "max_output_tokens");
+  }, async () => {
+    await d.execute(1);
+    assert.equal(d.saved.synthesisContinuation.responseId, responseId);
+    await d.execute(2);
+    assert.equal(posts, 1);
+    assert.equal(d.costs.length, 1);
+    assert.equal(d.costs[0].model, synthesisModel);
+    const finish = d.calls.filter(c => c.name === "restaurant_insight_finish_job").at(-1)!;
+    assert.equal(finish.args.p_retryable, false);
+    assert.ok(finish.args.p_error);
   });
 });

@@ -75,6 +75,16 @@ Deno.test("queue stores original normalized focus for every retry and omits empt
     assert.equal(Object.hasOwn(calls[1].args.p_input, "researchFocus"), false);
     await assert.rejects(() => queueAnalysis(db, "owner", { ...input, researchFocus: "x".repeat(2001) }), /2,000文字以内/);
     assert.equal(calls.length, 2);
+    assert.equal(calls[0].args.p_input.synthesisModel, "gpt-6.3-astra");
+    for (const synthesisModel of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"]) {
+      await queueAnalysis(db, "owner", { ...input, synthesisModel, researchFocus: focus });
+      assert.equal(calls.at(-1).args.p_input.synthesisModel, synthesisModel);
+      assert.equal(calls.at(-1).args.p_input.researchFocus, focus);
+    }
+    for (const synthesisModel of ["", null, 1, ["gpt-6.2-sol"], {}, "gpt-6.2-astra", "gpt-6.2-sol "]) {
+      await assert.rejects(() => queueAnalysis(db, "owner", { ...input, mode: "merge", synthesisModel }), /AIモデル/);
+    }
+    assert.equal(calls.length, 5);
   } finally {
     for (const [i, key] of ["OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY"].entries()) previousKeys[i] === undefined ? Deno.env.delete(key) : Deno.env.set(key, previousKeys[i]!);
   }
@@ -83,6 +93,10 @@ Deno.test("queue stores original normalized focus for every retry and omits empt
 Deno.test("saved report metadata is server-owned and older reports remain readable", () => {
   const persisted = reportWithResearchFocus(generatedReport, focus);
   assert.equal(persisted.researchFocus, focus);
+  const report = JSON.stringify({ ...persisted, qualityGate: { model: "gpt-6.2-sol-2026-10-01" } });
+  assert.equal(dbReport({ report }).synthesisModel, "gpt-6.2-sol");
+  assert.equal(dbReport({ report, source: "merged" }).synthesisModel, undefined);
+  assert.equal(dbReport({ report: JSON.stringify(persisted) }).synthesisModel, undefined);
   assert.equal(generatedReport.researchFocus, "AIが改変した指示");
   assert.equal(dbReport({ report: JSON.stringify(persisted) }).researchFocus, focus);
   assert.equal(Object.hasOwn(reportWithResearchFocus(generatedReport, ""), "researchFocus"), false);
