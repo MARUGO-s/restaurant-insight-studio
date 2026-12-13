@@ -43,7 +43,7 @@ Deno.test("executor uses only server generation and sends one metered background
     const method = init?.method ?? "GET";
     if (method === "POST") {
       posts++; const payload = JSON.parse(String(init?.body));
-      assert.equal(payload.model, "gpt-6.2-astra");
+      assert.equal(payload.model, "gpt-6.3-astra");
       assert.equal(payload.background, true);
       assert.equal(payload.store, true);
       assert.deepEqual(payload.include, ["web_search_call.action.sources"]);
@@ -51,12 +51,12 @@ Deno.test("executor uses only server generation and sends one metered background
       assert.equal(d.costs.at(-1).request_metadata.regeneration_id, generation);
       assert.equal(d.costs.at(-1).request_metadata.synthesis_background, true);
       assert.equal(d.costs.at(-1).request_status, "unknown");
-      assert.equal(d.costs.at(-1).model, "gpt-6.2-astra");
-      return Response.json({ id: "resp_new", model: "gpt-6.2-astra", status: "in_progress" });
+      assert.equal(d.costs.at(-1).model, "gpt-6.3-astra");
+      return Response.json({ id: "resp_new", model: "gpt-6.3-astra", status: "in_progress" });
     }
     gets++;
     assert.ok(String(url).includes("/resp_new"));
-    return Response.json({ id: "resp_new", model: "gpt-6.2-astra", status: "completed", output_text: JSON.stringify({ critique: "確認の制約を残す", report: withIntegrityReviews(qualityReport(), agents as any) }),
+    return Response.json({ id: "resp_new", model: "gpt-6.3-astra", status: "completed", output_text: JSON.stringify({ critique: "確認の制約を残す", report: withIntegrityReviews(qualityReport(), agents as any) }),
       output: [{ type: "web_search_call", action: { sources: [{ url: toolUrl }] } }], usage: { input_tokens: 10, output_tokens: 20 } });
   };
   try {
@@ -68,7 +68,7 @@ Deno.test("executor uses only server generation and sends one metered background
     assert.equal(d.saved.synthesisDraft.requiredReportVersion, 3);
     assert.ok(d.saved.synthesisDraft.toolSources.includes(toolUrl));
     assert.equal(d.costs.length, 2);
-    assert.equal(d.costs.at(-1).model, "gpt-6.2-astra");
+    assert.equal(d.costs.at(-1).model, "gpt-6.3-astra");
     assert.ok(Math.abs(d.costs.at(-1).list_price_usd - 0.01088) < 1e-10);
     const again = await execute(d, { ...d.saved, regenerationId: generation, requiredReportVersion: 3 });
     assert.equal(again.p_error, null); assert.equal(posts, 1); assert.equal(gets, 1); assert.equal(d.costs.length, 2);

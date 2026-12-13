@@ -6,7 +6,7 @@ import { withIntegrityReviews } from "./report_integrity_fixture.ts";
 const run = { id: "test-run", user_id: "test-owner", input: qualityInput };
 const jobId = "test-synthesis-job";
 const responseId = "resp_background_fixture";
-const synthesisModel = "gpt-6.2-astra";
+const synthesisModel = "gpt-6.3-astra";
 const historicalModel = "gpt-6.1-terra";
 const toolSource = "https://observed.test/source";
 const market = { id: "market", provider: "OpenAI", status: "done", text: "市場の調査記録", sources: [evidenceUrl] };
@@ -212,6 +212,7 @@ Deno.test("output caps continue the same Astra draft through background polls an
   const secondBoundary = whole.indexOf(" 追加の確認");
   const fragments = [whole.slice(0, firstBoundary), whole.slice(firstBoundary, secondBoundary), whole.slice(secondBoundary)];
   const requests: string[] = [];
+  const requestedModels: string[] = [];
   let post = 0;
   await withProvider(async (target, init) => {
     const url = new URL(String(target));
@@ -219,6 +220,7 @@ Deno.test("output caps continue the same Astra draft through background polls an
     if (init?.method === "POST") {
       assert.equal(url.pathname, "/v1/responses");
       const payload = JSON.parse(String(init.body));
+      requestedModels.push(payload.model);
       assert.equal(payload.model, synthesisModel);
       assert.equal(payload.max_output_tokens, 64_000);
       assert.equal(payload.background, true);
@@ -244,6 +246,7 @@ Deno.test("output caps continue the same Astra draft through background polls an
       const attempt = i + 1;
       const firstCall = d.calls.length;
       await d.execute(attempt);
+      assert.deepEqual(requestedModels, Array(i + 1).fill(synthesisModel));
       assert.equal(d.saved.backgroundSynthesisPending, true);
       assert.equal(d.costs[i].request_metadata.provider_response_id, ids[i]);
       await d.execute(attempt);
@@ -331,8 +334,10 @@ Deno.test("ambiguous continuation submission reserves one attempt without repost
 Deno.test("ambiguous initial submission keeps the reservation and blocks a second paid POST", async () => {
   const d = fakeDatabase();
   const methods: string[] = [];
+  const models: string[] = [];
   await withProvider(async (_target, init) => {
     methods.push(init?.method ?? "GET");
+    models.push(JSON.parse(String(init?.body)).model);
     assert.equal(d.costs.length, 1);
     assert.equal(d.costs[0].request_status, "unknown");
     assert.equal(d.costs[0].request_metadata.synthesis_background, true);
@@ -340,6 +345,8 @@ Deno.test("ambiguous initial submission keeps the reservation and blocks a secon
   }, async () => {
     await d.execute(9);
     assert.deepEqual(methods, ["POST"]);
+    assert.deepEqual(models, [synthesisModel]);
+    assert.equal(d.costs[0].model, synthesisModel);
     assert.equal(d.costs[0].request_status, "unknown");
     assert.equal(d.costs[0].request_metadata.provider_response_id ?? null, null);
     await d.execute(10);
@@ -385,6 +392,56 @@ Deno.test("completed Terra billing record recovers a missing checkpoint without 
     assert.ok(finish);
     assert.equal(finish.args.p_error, null);
     assert.equal(JSON.parse(finish.args.p_output.report_row.report).qualityGate.version, 3);
+  });
+});
+
+Deno.test("pending historical Astra 6.2 completes by GET only with original model and price snapshot", async (t) => {
+  for (const returnedModel of ["gpt-6.2-astra", null]) await t.step(returnedModel ?? "omitted provider model", async () => {
+    const pending = { ...historicalCost, id: "historical-astra-pending", model: "gpt-6.2-astra",
+      request_metadata: { synthesis_background: true, provider_response_id: responseId, response_status: "in_progress" } };
+    const d = fakeDatabase([pending]);
+    const methods: string[] = [];
+    await withProvider(async (target, init) => {
+      methods.push(init?.method ?? "GET");
+      assert.equal(new URL(String(target)).pathname, "/v1/responses/" + responseId);
+      assert.equal(init?.body, undefined);
+      return providerResponse("completed", returnedModel);
+    }, async () => {
+      await d.execute(9, { backgroundSynthesisPending: true });
+      assert.deepEqual(methods, ["GET"]);
+      assert.equal(d.costs.length, 1);
+      assert.equal(d.costs[0].id, pending.id);
+      assert.equal(d.costs[0].attempt_number, pending.attempt_number);
+      assert.equal(d.costs[0].model, "gpt-6.2-astra");
+      assert.equal(d.costs[0].request_status, "succeeded");
+      assert.equal(d.costs[0].measurement_status, "complete");
+      assert.deepEqual(d.costs[0].rates, { input_usd_per_million: 8, cached_input_usd_per_million: 0.4,
+        cache_write_usd_per_million: 10, output_usd_per_million: 40, web_search_usd_per_call: 0.01 });
+      assert.ok(Math.abs(d.costs[0].list_price_usd - 0.0188) < 1e-10);
+      assert.ok(d.saved.report_row);
+      assert.equal(d.saved.synthesisDraft.responseId, responseId);
+      const settled = structuredClone(d.costs[0]);
+      await d.execute(10);
+      assert.deepEqual(methods, ["GET"]);
+      assert.deepEqual(d.costs, [settled]);
+      assert.equal(d.calls.filter(c => c.name === "restaurant_insight_finish_job").at(-1)?.args.p_error, null);
+    });
+  });
+});
+
+Deno.test("unknown historical Astra 6.2 without response ID cannot buy a new Astra 6.3 attempt", async () => {
+  const pending = { ...historicalCost, model: "gpt-6.2-astra", request_metadata: { synthesis_background: true } };
+  const d = fakeDatabase([pending]);
+  let fetches = 0;
+  await withProvider(async () => { fetches++; throw new Error("unexpected provider request"); }, async () => {
+    await d.execute(9, { backgroundSynthesisPending: true });
+    await d.execute(10);
+    assert.equal(fetches, 0);
+    assert.deepEqual(d.costs, [pending]);
+    assert.equal(d.saved.report_row, undefined);
+    const finish = d.calls.filter(c => c.name === "restaurant_insight_finish_job").at(-1)!;
+    assert.ok(finish.args.p_error);
+    assert.equal(finish.args.p_retryable, false);
   });
 });
 

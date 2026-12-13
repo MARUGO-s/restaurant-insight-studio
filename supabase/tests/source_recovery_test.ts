@@ -418,8 +418,8 @@ Deno.test("new synthesis journals its completed original before validating and r
     assert.equal(init?.method, "POST");
     const payload = JSON.parse(String(init?.body));
     assert.equal(payload.background, true);
-    assert.equal(payload.model, "gpt-6.2-astra");
-    return Response.json({ id: "resp_new", status: "completed", model: "gpt-6.2-astra", output_text: freshText,
+    assert.equal(payload.model, "gpt-6.3-astra");
+    return Response.json({ id: "resp_new", status: "completed", model: "gpt-6.3-astra", output_text: freshText,
       usage: { input_tokens: 10, output_tokens: 20 },
     });
   };

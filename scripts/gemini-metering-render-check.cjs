@@ -126,6 +126,12 @@ try {
   assert.match(summary, /<strong>判明分 6\.34円 \+ 未算定<\/strong>/);
   assert.match(summary, /class="cost-run-breakdown"><span>グルメ媒体調査 gemini-3\.8-flash: 6\.34円<\/span>/);
 
+  for (const [operation, label] of [["report_merge", "レポート統合"], ["fact_check_synthesis", "反証・統合"]]) {
+    const mixed = renderCosts(["gpt-6.2-astra", "gpt-6.3-astra"].map(model => ({
+      ...zeroSearch, id: model, run_id: model, provider: "OpenAI", operation, model,
+    })));
+    for (const model of ["gpt-6.2-astra", "gpt-6.3-astra"]) assert.ok(mixed.includes(`${label} ${model}:`));
+  }
   const astraSummary = renderCosts([
     { id: "merge-cost", user_id: "user-1", run_id: "merge-run", report_id: "merged-report", operation: "report_merge", provider: "OpenAI", model: "gpt-6.2-astra", request_status: "succeeded", measurement_status: "complete", usage: { input_tokens: 1000, output_tokens: 200 }, rates: {}, list_price_usd: 0.98, pricing_as_of: "2026-11-21", created_at: "2026-11-21T13:16:00Z" },
     { id: "synth-cost", user_id: "user-1", run_id: "analysis-run", report_id: "analysis-report", operation: "fact_check_synthesis", provider: "OpenAI", model: "gpt-6.2-astra", request_status: "succeeded", measurement_status: "complete", usage: { input_tokens: 2000, output_tokens: 400 }, rates: {}, list_price_usd: 1.62, pricing_as_of: "2026-11-20", created_at: "2026-11-20T05:25:00Z" },

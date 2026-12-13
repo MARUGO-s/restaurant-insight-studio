@@ -23,7 +23,7 @@ const issue = {
   report_date: "2020-01-02",
   revision: 7,
 };
-function database(rows: any[] = [app], issues: any[] = [issue]) {
+function database(rows: any[] = [app], issues: any[] = [issue], costs: any[] = []) {
   const calls: any[] = [];
   const db = {
     from(table: string) {
@@ -50,10 +50,12 @@ function database(rows: any[] = [app], issues: any[] = [issue]) {
         limit() {
           return q;
         },
-        update() {
+        update(row: any) {
+          calls.push({ table, update: structuredClone(row) });
           return q;
         },
-        insert() {
+        insert(row: any) {
+          calls.push({ table, insert: structuredClone(row) });
           return { error: null };
         },
         then(fn: any) {
@@ -61,7 +63,7 @@ function database(rows: any[] = [app], issues: any[] = [issue]) {
             ? rows
             : table === "restaurant_insight_hermes_reports"
             ? issues
-            : [];
+            : table === "restaurant_insight_cost_events" ? costs : [];
           return Promise.resolve({ data: data.filter((r) => filters.every((f) => f(r))), error: null }).then(
             fn,
           );
@@ -107,17 +109,28 @@ const html = `<html><head><style>PRIVATE_STYLE</style></head><body><h1>日次で
 <section><p>${
   "観測".repeat(10000)
 }</p></section><section><h2>最終章の観測</h2><li id="s1"><a href="${verifiedSource}">食べログ 根拠</a></li><a href="https://example.com/private?token=PRIVATE_QUERY">非公開リンク</a></section></body></html>`;
-async function worker(issues: any[], rows = [app], ids = [appId], hs = [hid], destination = {}) {
-  const { db, calls } = database(rows, issues);
+async function worker(issues: any[], rows = [app], ids = [appId], hs = [hid], destination = {}, resume?: "poll" | "saved") {
+  const prior = { id: "cost_old", user_id: owner, run_id: "fixture-run", job_id: "fixture-job", operation: "report_merge",
+    attempt_number: 1, provider: "OpenAI", model: "gpt-6.2-astra", request_status: resume === "saved" ? "succeeded" : "unknown",
+    "request_metadata->>synthesis_background": "true", request_metadata: { synthesis_background: true, provider_response_id: "resp_fixture",
+      response_status: resume === "saved" ? "completed" : "in_progress" } };
+  const { db, calls } = database(rows, issues, resume ? [prior] : []);
   const posts: any[] = [];
   const orig = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
-    assert.equal(String(url), "https://api.openai.com/v1/responses");
-    posts.push(JSON.parse(String(init?.body)));
+    if (resume) {
+      calls.push({ method: init?.method });
+      assert.equal(init?.method, "GET");
+      assert.equal(new URL(url.toString()).pathname, "/v1/responses/resp_fixture");
+    } else {
+      assert.equal(String(url), "https://api.openai.com/v1/responses");
+      posts.push(JSON.parse(String(init?.body)));
+    }
     return Response.json({
       id: "resp_fixture",
       status: "completed",
-      model: "gpt-6.2-astra",
+      ...(resume ? {} : { model: "gpt-6.3-astra" }),
+      usage: { input_tokens: 100, output_tokens: 200 },
       output: [{
         type: "message",
         content: [{
@@ -131,8 +144,9 @@ async function worker(issues: any[], rows = [app], ids = [appId], hs = [hid], de
   try {
     await executeJob(db, {
       id: "fixture-job",
-      job_key: "merge_selected_hermes_v1",
-      output: {},
+      job_key: hs.length ? "merge_selected_hermes_v1" : "merge_reports",
+      output: resume === "saved" ? { synthesisDraft: { version: 1, responseStatus: "completed", costId: prior.id,
+        responseId: "resp_fixture", text: JSON.stringify({ critique: "架空の突合せ", report: qualityReport() }), toolSources: [] } } : {},
       attempts: 1,
       lease_token: "fixture-lease",
     }, {
@@ -140,12 +154,11 @@ async function worker(issues: any[], rows = [app], ids = [appId], hs = [hid], de
       user_id: owner,
       input: {
         mode: "merge",
-        mergeContract: "merge_selected_hermes_v1",
+        ...(hs.length ? { mergeContract: "merge_selected_hermes_v1", hermesReportIds: hs } : {}),
         storeName: app.store_name,
         storeUrl: app.store_url,
         selectedSites: [{ id: "official", name: "公式サイト", url: app.store_url }],
         reportIds: ids,
-        hermesReportIds: hs,
         ...destination,
       },
     });
@@ -155,10 +168,53 @@ async function worker(issues: any[], rows = [app], ids = [appId], hs = [hid], de
   }
   return { calls, posts, finish: calls.find((x) => x.name === "restaurant_insight_finish_job")?.args };
 }
+function assertMergeModel(posts: any[], finish: any, calls: any[]) {
+  assert.equal(posts[0].model, "gpt-6.3-astra");
+  assert.deepEqual(posts[0].reasoning, { effort: "medium" });
+  assert.equal(posts[0].max_output_tokens, 64_000);
+  assert.equal(posts[0].background, true);
+  assert.equal(posts[0].store, true);
+  assert.deepEqual(posts[0].tools, [{ type: "web_search" }]);
+  const reservations = calls.filter(c => c.table === "restaurant_insight_cost_events" && c.insert);
+  assert.equal(reservations.length, 1);
+  assert.equal(reservations[0].insert.model, "gpt-6.3-astra");
+  const settled = calls.find(c => c.update?.request_status === "succeeded").update;
+  assert.equal(settled.model, "gpt-6.3-astra");
+  assert.equal(settled.measurement_status, "complete");
+  assert.deepEqual(settled.rates, { input_usd_per_million: 8, cached_input_usd_per_million: 0.4,
+    cache_write_usd_per_million: 10, output_usd_per_million: 40, web_search_usd_per_call: 0.01 });
+  assert.ok(Math.abs(settled.list_price_usd - 0.0088) < 1e-10);
+  const report = JSON.parse(finish.p_output.report_row.report);
+  assert.equal(report.merge.model, "gpt-6.3-astra");
+  assert.equal(report.qualityGate.model, "gpt-6.3-astra");
+}
+Deno.test("resuming a 6.2 merge never relabels its report or buys another response", async () => {
+  for (const mode of ["poll", "saved"] as const) {
+    const { finish, calls } = await worker([{ ...issue, report_html: html }], [app], [appId], [hid], {}, mode);
+    assert.equal(finish?.p_error, null);
+    assert.equal(calls.some(c => c.insert), false);
+    assert.deepEqual(calls.filter(c => c.method).map(c => c.method), mode === "poll" ? ["GET"] : []);
+    const row = finish.p_output.report_row;
+    const report = JSON.parse(row.report);
+    assert.equal(report.merge.model, "gpt-6.2-astra");
+    assert.equal(report.qualityGate.model, "gpt-6.2-astra");
+    assert.ok(row.agents[0].text.startsWith("gpt-6.2-astra "));
+  }
+});
+Deno.test("ordinary saved-report merge uses Astra 6.3 and records its price snapshot", async () => {
+  const second = { ...app, id: "10000000-0000-4000-8000-000000000007" };
+  const { posts, finish, calls } = await worker([], [app, second], [appId, second.id], []);
+  assert.equal(finish?.p_error, null);
+  assert.equal(posts.length, 1);
+  assertMergeModel(posts, finish, calls);
+  assert.deepEqual(finish.p_output.report_row.source_report_ids, [appId, second.id]);
+  assert.equal(calls.some(c => c.name === "restaurant_insight_selected_hermes_source"), false);
+});
 Deno.test("merge worker uses the exact inert weekly document in the normal bounded provider request and saved lineage", async () => {
   const { posts, finish, calls } = await worker([{ ...issue, report_html: html }]);
   assert.equal(finish?.p_error, null);
   assert.equal(posts.length, 1);
+  assertMergeModel(posts, finish, calls);
   const prompt = posts[0].input;
   for (
     const s of [

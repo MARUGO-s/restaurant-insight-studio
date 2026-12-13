@@ -223,7 +223,7 @@ function RunProgress({ run, state, polling, retrying, busy, notice, onRetry, onR
   const statusNames = { pending: "待機中", running: "調査中", done: "完了", failed: "未完了" };
   return <section className={`panel durable-progress ${failed ? "has-failure" : ""}`} aria-label={isMerge ? "統合の進行状況" : "解析の進行状況"}>
     <header><div><span className="panel-kicker">{isMerge ? "MERGED REPORT" : "RESEARCH PROGRESS"}</span><h3>{failed ? (isMerge ? "統合が未完了です" : "未完了の調査があります") : notice ? "状況を確認しています" : isMerge ? "保存レポートを突き合わせ、1本にまとめています" : state?.progressStage === "checking" ? "反証を確認し、総合レポートを作成しています" : "専門AIが調査を進めています"}</h3><p>{run.storeName || "店舗分析"} · 経過 {elapsedLabel} · {done}/{jobs.length}段階完了</p></div>{polling && <i className="spinner large"/>}</header>
-    <p className="run-guidance">{isMerge ? "統合は OpenAI gpt-6.2-astra で実行します。画面を閉じても処理は続き、同じアカウントで開くと進行状況を確認できます。完了すると「統合版」タブに保存されます。" : "調査結果は段階ごとに保存されます。画面を閉じても調査は続き、同じアカウントで開くと進行状況を確認できます。X調査は直近と過去を分けて実行し、再試行を含む解析には30分以上かかる場合があります。"}</p>
+    <p className="run-guidance">{isMerge ? "新しいレポートの統合には OpenAI gpt-6.3-astra を使います。画面を閉じても処理は続き、同じアカウントで開くと進行状況を確認できます。完了すると「統合版」タブに保存されます。" : "調査結果は段階ごとに保存されます。画面を閉じても調査は続き、同じアカウントで開くと進行状況を確認できます。X調査は直近と過去を分けて実行し、再試行を含む解析には30分以上かかる場合があります。"}</p>
     <ResearchFocusNote text={state?.researchFocus ?? run.researchFocus}/>
     {notice && <div className="run-connection-notice" role="status">{notice}</div>}
     <ol className="run-job-list">{jobs.map((job, index) => {
@@ -865,7 +865,7 @@ export default function App() {
               <div><span className="role-icon gourmet">G</span><span><b>グルメ媒体</b><small>Gemini · ページ本文と検索</small></span></div>
               <div><span className="role-icon social">X</span><span><b>SNS・Xの声</b><small>Grok · X Search</small></span></div>
             </div>
-            <p className="muted form-intro">GPT-6.2 Astraが最終レポートを作成します。出力上限に達した場合は最大3回まで自動で続きを作成し、その分のAPI料金が発生します。</p>
+            <p className="muted form-intro">GPT-6.3 Astraが最終レポートを作成します。出力上限に達した場合は最大3回まで自動で続きを作成し、その分のAPI料金が発生します。</p>
             <button className="primary-button" disabled={!!working || !!activeRun || discoveringRun || (!selectedSiteIds.length && !customSites.length)}>{working === "analysis" ? <><i className="spinner" />解析を実行しています</> : discoveringRun ? "実行中の解析を確認しています" : activeRun ? "進行中の解析を確認してください" : "選択したサイトを分析　↗"}</button>
             <div className="privacy-note">公開情報を対象に調査します。AI APIキーはSupabase Edge Functionからのみ利用します。</div>
           </form>

@@ -103,6 +103,8 @@ assert.match(html, /選んだ2件を統合する/);
 assert.doesNotMatch(html, /同じ店舗として自動でまとめられるレポートは見つかりませんでした/);
 
 const appSource = fs.readFileSync(path.join(process.cwd(), "src/App.tsx"), "utf8");
+assert.ok(appSource.includes("新しいレポートの統合には OpenAI gpt-6.3-astra を使います。"));
+assert.ok(appSource.includes("GPT-6.3 Astraが最終レポートを作成します。"));
 assert.match(appSource, /setMergeOpen\(true\)/);
 assert.doesNotMatch(appSource, /getElementById\("merge-panel"\)/);
 assert.doesNotMatch(appSource, /scrollIntoView/);
