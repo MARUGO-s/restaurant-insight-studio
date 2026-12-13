@@ -463,6 +463,87 @@ export async function verifyLegacyPages(targets: string[]) {
   return results.filter(p => p !== null);
 }
 
+// Only public store details with a platform-defined shop identifier are eligible.
+// Tabelog and Hotpepper have their own (stricter) product checks below.
+const linkedStores = [
+  { id: "gurunavi", root: /^(https:\/\/r\.gnavi\.co\.jp\/[a-z0-9]{12}\/)/,
+    detail: /^(?:menu\d{1,2}|equipment(?:\/[a-z_-]{1,32})?|photo|kodawari|map)\/$/ },
+  { id: "hitosara", root: /^(https:\/\/hitosara\.com\/\d{10}\/)/,
+    detail: /^(?:food|drink|course|lunch|photo|map|facility|recommend)\.html$/ },
+  { id: "ikyu", root: /^(https:\/\/restaurant\.ikyu\.com\/\d{6}\/)/,
+    detail: /^(?:menu|photos?|access|plan\d{5,12})\/?$/ },
+  { id: "ozmall", root: /^(https:\/\/www\.ozmall\.co\.jp\/restaurant\/\d{1,10}\/)/,
+    detail: /^(?:menu|plan|photo|seat|access|review)\/$/ },
+  { id: "retty", root: /^(https:\/\/retty\.me\/area\/PRE\d{2}\/ARE\d{1,5}\/SUB\d{1,8}\/\d{10,16}\/)/,
+    detail: /^(?:menu|photos|map|reports)\/$/ },
+];
+type LinkedTarget = { parentUrl: string; url: string; expectedName?: string };
+const compactShopName = (s: string) => s.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+export function linkedPageTargets(missing: string[], observed: string[], selectedSites: { id: string; url: string }[], storeName: string) {
+  const known = new Set(observed);
+  const targets: LinkedTarget[] = [];
+  const roots = new Set<string>();
+  for (const url of new Set(missing)) {
+    if (known.has(url)) continue;
+    for (const rule of linkedStores) {
+      const parentUrl = rule.root.exec(url)?.[1];
+      if (!parentUrl || !known.has(parentUrl) || !rule.detail.test(url.slice(parentUrl.length))) continue;
+      const site = selectedSites.find(site => site.id === rule.id);
+      if (!site) continue;
+      if (site.url) {
+        if (httpsUrl(site.url)?.href !== site.url || rule.root.exec(site.url)?.[1] !== parentUrl) continue;
+      } else if (!compactShopName(storeName) || observed.some(value => value !== parentUrl && rule.root.exec(value)?.[1] === value)) {
+        // Search results can include competitors. Without an explicit shop URL,
+        // require a unique recorded root and verify the shop name on that page.
+        continue;
+      }
+      roots.add(parentUrl);
+      targets.push({ parentUrl, url, ...(site.url ? {} : { expectedName: compactShopName(storeName) }) });
+      if (roots.size > 3 || targets.length > 8) return [];
+      break;
+    }
+  }
+  return targets;
+}
+
+async function readLinkedPage(url: string, parent: boolean, expectedName?: string) {
+  try {
+    const $ = await readPublicHtml(url, 1024 * 1024);
+    $("script,style,noscript,template").remove();
+    const canonical = $('link[rel="canonical"]'), title = $("title").text().trim();
+    if (canonical.length !== 1 || canonical.attr("href") !== url || $("base[href]").length || !title ||
+      /404|見つかりません|お探しのページ|access denied|not found|captcha|just a moment|ログインが必要/i.test(title)) return null;
+    if (expectedName && !$("h1, .shop-info__ruby").toArray().some(el => compactShopName($(el).text()) === expectedName)) return null;
+    const links = new Set<string>(), base = new URL(url);
+    if (parent) $("a[href]").each((_, el) => {
+      const href = $(el).attr("href")!;
+      const link = httpsUrl(href, base);
+      if (link && link.href.startsWith(url)) links.add(link.href);
+    });
+    $("nav,footer,header").remove();
+    const text = $("body").text().replace(/\s+/g, " ").trim();
+    if (text.length < 100) return null;
+    return { retrievedAt: new Date().toISOString(), text: text.slice(0, 4000), links };
+  } catch { return null; }
+}
+
+// Single hop only. Neither a link on the root nor a matching hostname is a receipt.
+export async function verifyLinkedPages(targets: LinkedTarget[]) {
+  const roots = new Map(targets.map(t => [t.parentUrl, t.expectedName]));
+  const parents = new Map(await Promise.all([...roots].map(async ([url, name]) => [url, await readLinkedPage(url, true, name)] as const)));
+  const linked = targets.filter(t => parents.get(t.parentUrl)?.links.has(t.url));
+  const pages = [];
+  for (let i = 0; i < linked.length; i += 3) {
+    const batch = await Promise.all(linked.slice(i, i + 3).map(async target => {
+      const page = await readLinkedPage(target.url, false);
+      return page && { ...target, parentRetrievedAt: parents.get(target.parentUrl)!.retrievedAt, kind: "linked_detail",
+        retrievedAt: page.retrievedAt, text: page.text };
+    }));
+    pages.push(...batch.filter(page => page !== null));
+  }
+  return pages;
+}
+
 export const MAX_HOTPEPPER_COURSES = 20; // Same as the course comparison in the research brief.
 const HOTPEPPER_CONCURRENCY = 3;
 export type CoursePage = { url: string; retrievedAt: string; text: string };

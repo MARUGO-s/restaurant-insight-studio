@@ -919,3 +919,113 @@ Deno.test("a capped draft stays in its original review format and a mismatched p
     });
   });
 });
+
+Deno.test("saved GNAVI citations require same-store linked page receipts once, with no AI calls on recheck", async t => {
+  const root = "https://r.gnavi.co.jp/abcd00001234/";
+  const urls = [root + "equipment/koshitsu/", root + "menu3/"];
+  const input = { ...qualityInput, selectedSites: [...qualityInput.selectedSites, { id: "gurunavi", name: "ぐるなび", url: "" }] };
+  const report = withIntegrityReviews(qualityReport(), [market, gourmet, social]);
+  report.researchCoverage.push({ ...report.researchCoverage[0], targetId: "gurunavi", site: "ぐるなび", sources: [root] });
+  Object.assign(report.claimReviews[1], { decision: "supported", reason: "個室利用と料理の案内を照合した。", sources: urls });
+  report.keyFindings[0].sources = urls;
+  report.detailSections[0].sources = urls;
+  const text = JSON.stringify({ critique: "予約条件と個室利用の記載を確認。", report });
+  const links = '<a href="' + urls[0] + '">個室</a><a href="' + urls[1] + '">メニュー</a>';
+  const body = "個室は四名様から八名様までご利用いただけます。季節のコース料理を希望される場合は前日までにご予約ください。".repeat(5);
+
+  for (const mode of ["valid", "soft 404", "detail unavailable", "root unavailable", "costId", "responseId", "missing id", "interrupted"]) await t.step(mode, async () => {
+    const d = fakeDatabase([{ ...historicalCost, request_status: "succeeded", model: synthesisModel,
+      request_metadata: { synthesis_background: true, provider_response_id: responseId, response_status: "completed" } }], research, input);
+    const costs = structuredClone(d.costs);
+    const mismatch = mode === "costId" || mode === "responseId" || mode === "missing id";
+    Object.assign(d.saved, {
+      backgroundSynthesisPending: false, sourceIndex: [evidenceUrl],
+      synthesisDraft: { version: 1, requiredReportVersion: 3, responseStatus: "completed", responseId, text,
+        toolSources: [root], costId: historicalCost.id, ...(mismatch ? { [mode]: "resp_other_record" } : {}) },
+      sourceRecovery: { version: 1, status: "needs_review", reason: "quality_gate_failed", unmatchedSources: urls, additionalGenerations: 0 },
+    });
+    if (mode === "missing id") delete d.saved.synthesisDraft.costId;
+    if (mode === "interrupted") {
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+      d.saved.linkedSourceCheck = { version: 1, originalHash: Array.from(new Uint8Array(digest))
+        .map(b => b.toString(16).padStart(2, "0")).join(""), costId: historicalCost.id, responseId, pages: [] };
+    }
+    const requests: string[] = [];
+    await withProvider(async (target, init) => {
+      const url = String(target);
+      requests.push([init?.method, url, init?.redirect, init?.credentials].join(" "));
+      if ((mode === "root unavailable" && url === root) || (mode === "detail unavailable" && url === urls[1])) {
+        return new Response(null, { status: 503 });
+      }
+      const title = mode === "soft 404" && url === urls[1] ? "ページが見つかりません | ぐるなび" :
+        "テスト店 " + (url === root ? "店舗情報" : url === urls[0] ? "個室・設備" : "料理メニュー") + "（四谷） - 楽天ぐるなび";
+      return html('<html><head><link rel="canonical" href="' + url + '"><title>' + title + '</title></head><body>' +
+        '<h1>テスト店</h1><main>' + (url === root ? links : "") + '<p>' + body + '</p></main></body></html>');
+    }, async () => {
+      const expected = mismatch || mode === "interrupted" ? [] : mode === "root unavailable" ? [root] : [root, ...urls];
+      for (const attempt of [2, 3]) {
+        await d.execute(attempt);
+        assert.deepEqual(requests.toSorted(), expected.map(url => "GET " + url + " error omit").toSorted());
+        assert.deepEqual(d.costs, costs);
+        assert.equal(d.saved.synthesisDraft.text, text);
+        const finish = d.calls.filter(c => c.name === "restaurant_insight_finish_job").at(-1)!.args;
+        if (mode !== "valid") {
+          assert.ok(finish.p_error);
+          assert.equal(finish.p_retryable, false);
+          assert.equal(d.saved.sourceRecovery.status, "needs_review");
+          assert.equal(d.saved.report_row, undefined);
+          continue;
+        }
+        assert.equal(finish.p_error, null);
+        const result = JSON.parse(finish.p_output.report_row.report);
+        for (const key of Object.keys(report)) assert.deepEqual(result[key], report[key], key);
+        const checks = result.qualityGate.publicPageChecks;
+        assert.equal(checks.additionalGenerations, 0);
+        for (const url of urls) {
+          const pages = checks.pages.filter((p: any) => p.url === url);
+          assert.equal(pages.length, 1);
+          assert.ok(Number.isFinite(Date.parse(pages[0].retrievedAt)));
+          assert.ok(!("text" in pages[0]));
+        }
+      }
+    });
+  });
+});
+
+Deno.test("fresh web aliases are checked on the first completion and never trusted as retrieval metadata", async () => {
+  const root = "https://r.gnavi.co.jp/abcd00001234/", url = root + "menu3/";
+  const input = { ...qualityInput, selectedSites: [...qualityInput.selectedSites, { id: "gurunavi", name: "ぐるなび", url: "" }] };
+  const report = withIntegrityReviews(qualityReport(), [market, gourmet, social]);
+  report.researchCoverage.push({ ...report.researchCoverage[0], targetId: "gurunavi", site: "ぐるなび", sources: ["W1"] });
+  report.claimReviews[1].sources = ["W1"];
+  report.keyFindings[0].sources = ["W1"];
+  report.detailSections[0].sources = ["W1"];
+  report.webSources = { W1: url };
+  const raw = JSON.stringify({ critique: "掲載内容の照合", report });
+  for (const source of [root, url, undefined]) {
+    const d = fakeDatabase([], research, input);
+    const requests: string[] = [];
+    await withProvider(async (target, init) => {
+      requests.push(init?.method === "POST" ? "POST" : String(target));
+      if (init?.method === "POST") return providerSegment(responseId, "completed", raw, source);
+      return html('<html><head><title>テスト店</title><link rel="canonical" href="' + target + '"></head>' +
+        '<body><h1>テスト店</h1><a href="menu3/">料理の詳細</a>' + "会食のコースは四名から承ります。".repeat(10) + '</body></html>');
+    }, async () => {
+      await d.execute(1);
+      const saved = structuredClone(d.costs);
+      assert.equal(!!d.saved.report_row, !!source);
+      await d.execute(2);
+      assert.deepEqual(d.costs, saved);
+      assert.deepEqual(requests, source === root ? ["POST", root, url] : ["POST"]);
+      assert.equal(d.saved.synthesisDraft.text, raw);
+      if (source) {
+        const finalized = JSON.parse(d.saved.report_row.report);
+        assert.deepEqual(finalized.claimReviews[1].sources, [url]);
+        assert.equal(finalized.qualityGate.publicPageChecks?.pages.length ?? 0, source === root ? 1 : 0);
+      } else {
+        assert.deepEqual(d.saved.sourceRecovery.unmatchedSources, [url]);
+        assert.equal(d.saved.report_row, undefined);
+      }
+    });
+  }
+});
