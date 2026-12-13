@@ -922,3 +922,33 @@ Deno.test("Gemini menu IDs can refer only to retrieved pages in the same request
     if (priorKey === undefined) Deno.env.delete("GEMINI_API_KEY"); else Deno.env.set("GEMINI_API_KEY", priorKey);
   }
 });
+
+Deno.test("shared course paragraphs round-trip verbatim with every source, price and restriction", () => {
+  const repeated = [
+    "予約条件：前日までにお席をご予約ください。追加や人数変更の締切は曜日で異なります。",
+    "遅れる場合は電話でお知らせください。当日の変更は受付時に確認します。\r",
+    "注意事項： T1 という席名の指定は受け付けていません。全角　空白や \"記号\" も含みます。",
+    "設備：お子様用の椅子をご用意できます。台数に限りがあるため事前にご相談ください。",
+  ].join("\n");
+  const pages = Array.from({ length: 6 }, (_, i) => ({
+    kind: "tabelog-course-detail" as const, url: courseUrl + (123 + i), status: "retrieved" as const,
+    retrievedAt: new Date(1000 * i).toISOString(), text: ["商品" + i, repeated, (3000 + i) + "円",
+      i === 1 ? "二名のみ" : "二名以上", "", "末尾" + i].join("\n"),
+  }));
+  const original = structuredClone(pages);
+  const raw = directPageEvidence(pages, new Map(pages.map((p, i) => [p, "P" + i])));
+  const compact = JSON.parse(raw.split("\n").find(line => line.startsWith('{"commonText":'))!);
+  assert.equal(compact.pages.length, pages.length);
+  assert.ok(raw.length < JSON.stringify(pages).length);
+  for (const [i, item] of compact.pages.entries()) {
+    const { textParts, pageId, ...receipt } = item;
+    const text = textParts.map((v: any) => typeof v === "string" ? v : compact.commonText[v.ref]).join("\n");
+    assert.equal(pageId, "P" + i);
+    assert.deepEqual({ ...receipt, text }, original[i]);
+  }
+  assert.deepEqual(pages, original);
+  const short = pages.slice(0, 2).map((p, i) => ({ ...p, text: "共通部分\n料金" + i }));
+  assert.ok(directPageEvidence(short).includes(JSON.stringify(short)));
+  const changed = pages.map((p, i) => ({ ...p, text: p.text.split("\n").map(line => line + i).join("\n") }));
+  assert.ok(directPageEvidence(changed).includes(JSON.stringify(changed)));
+});

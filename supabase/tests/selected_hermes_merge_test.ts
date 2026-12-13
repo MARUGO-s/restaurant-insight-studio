@@ -176,6 +176,8 @@ function assertMergeModel(posts: any[], finish: any, calls: any[]) {
   assert.equal(posts[0].model, "gpt-6.3-astra");
   assert.deepEqual(posts[0].reasoning, { effort: "medium" });
   assert.equal(posts[0].max_output_tokens, 64_000);
+  assert.deepEqual(posts[0].prompt_cache_options, { mode: "explicit" });
+  assert.equal(posts[0].background_options, undefined);
   assert.equal(posts[0].background, true);
   assert.equal(posts[0].store, true);
   assert.deepEqual(posts[0].tools, [{ type: "web_search" }]);
@@ -591,4 +593,15 @@ Deno.test("only public citation paths survive even on an otherwise trusted sourc
   });
   assert.deepEqual(d.sources, []);
   for (const l of links) assert.ok(!d.text.includes(l));
+});
+
+Deno.test("merging removes JSON layout only and preserves spaces and line breaks within the evidence", async () => {
+  const original = { keyMessage: '予約は  平日のみ。\n  17時〜。', limitations: ['単位は「件」。  \\n は文字列。'] };
+  const saved = { ...app, report: JSON.stringify(original) };
+  const second = { ...app, id: "10000000-0000-4000-8000-000000000007" };
+  const { posts, finish } = await worker([], [saved, second], [appId, second.id], []);
+  assert.equal(finish?.p_error, null);
+  const dossier = posts[0].input.split("【元レポート1】\n")[1].split("\n\n【元レポート2】")[0];
+  assert.deepEqual(JSON.parse(dossier).report, original);
+  assert.ok(dossier.length < JSON.stringify(JSON.parse(dossier), null, 2).length);
 });

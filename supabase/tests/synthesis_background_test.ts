@@ -458,6 +458,10 @@ Deno.test("ordinary synthesis submits once and polls the same background respons
       assert.equal(payload.background, true);
       assert.equal(payload.store, true);
       assert.notEqual(payload.stream, true);
+      assert.deepEqual(payload.prompt_cache_options, { mode: "explicit" });
+      assert.equal(typeof payload.input, "string");
+      assert.equal(payload.background_options, undefined);
+      assert.equal(payload.service_tier, undefined);
       assert.deepEqual(payload.include, ["web_search_call.action.sources"]);
       assert.equal(d.costs.length, 2);
       assert.equal(d.costs[1].model, synthesisModel);
@@ -544,6 +548,7 @@ Deno.test("output caps continue the same Astra draft through background polls an
       assert.equal(url.pathname, "/v1/responses");
       const payload = JSON.parse(String(init.body));
       requestedModels.push(payload.model);
+      assert.deepEqual(payload.prompt_cache_options, post ? undefined : { mode: "explicit" });
       assert.equal(payload.model, synthesisModel);
       assert.equal(payload.max_output_tokens, 64_000);
       assert.equal(payload.background, true);
@@ -776,6 +781,9 @@ Deno.test("market research keeps using Terra and its own cost operation", async 
     assert.equal(payload.model, historicalModel);
     assert.equal(payload.reasoning.effort, "low");
     assert.equal(payload.max_output_tokens, 16_000);
+    assert.deepEqual(payload.prompt_cache_options, { mode: "explicit" });
+    assert.equal(typeof payload.input, "string");
+    assert.equal(payload.background_options, undefined);
     assert.match(payload.input, /個別出典URL.*反証・留保/);
     assert.match(payload.input, /再検索は不足・矛盾・反例・更新/);
     assert.match(payload.input, /実読できた3店を目安に比較する（最大5店）/);
@@ -1028,4 +1036,39 @@ Deno.test("fresh web aliases are checked on the first completion and never trust
       }
     });
   }
+});
+
+Deno.test("Astra expands a URL-adjacent quote across a continuation without a separate repair call", async () => {
+  const jobs = structuredClone(research);
+  const quote = "一般利用者の投稿だけから全利用者の体験まで同じであるとは判断できない。";
+  jobs[2].output.text = quote + " " + evidenceUrl;
+  const d = fakeDatabase([], jobs);
+  let posts = 0, originalPrompt = "";
+  await withProvider(async (_, init) => {
+    const body = JSON.parse(String(init?.body));
+    assert.equal(init?.method, "POST");
+    assert.equal(body.model, "gpt-6.3-astra");
+    assert.equal(body.reasoning.effort, "medium");
+    if (++posts === 1) {
+      originalPrompt = body.input;
+      return providerSegment(responseId, "incomplete", '{"critique":"要確認",', undefined, "max_output_tokens");
+    }
+    assert.equal(body.input[0].content, originalPrompt);
+    const id = new RegExp("(Q[1-9]\\d*):" + quote + " SRC1").exec(originalPrompt)?.[1];
+    assert.ok(id);
+    const report = withIntegrityReviews(qualityReport(), [market, gourmet, social]);
+    report.claimReviews[2] = [id, "unverified", "個人差を考慮し判断を保留", ["SRC1"]];
+    return providerSegment("resp_2", "completed", '"report":' + JSON.stringify(report) + '}');
+  }, async () => {
+    await d.execute(1);
+    await d.execute(2);
+    assert.equal(d.calls.filter(c => c.name === "restaurant_insight_finish_job").at(-1)!.args.p_error, null);
+    const recovered = JSON.parse(d.saved.report_row.report);
+    assert.deepEqual(recovered.claimReviews[2], { agentId: "social", claim: quote,
+      decision: "unverified", reason: "個人差を考慮し判断を保留", sources: [evidenceUrl] });
+    assert.equal(recovered.detailSections.length, 10);
+    await d.execute(3);
+    assert.equal(posts, 2);
+    assert.equal(d.costs.length, 2);
+  });
 });

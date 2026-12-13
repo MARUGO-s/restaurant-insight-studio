@@ -120,3 +120,69 @@ Deno.test("wire keys cannot confer evidence or change the one-to-one product and
     await assert.rejects(() => finish(wire), message, String(change));
   }
 });
+
+const lunchClaim = "平日の昼だけは前日までの電話予約で個室を利用できると記載されている。";
+const bookingCell = "週末の夜のコースは　四名以上で来店する場合のみ事前予約が必要";
+
+Deno.test("extended quotation IDs preserve exact sentences, table cells, Markdown and v1 numbering", () => {
+  const notes = structuredClone(agents);
+  const link = "[" + lunchClaim + "](https://example.test/Q3?q=1)";
+  notes[0].text = "- " + lunchClaim + " " + link + "\r\n" + lunchClaim + " " + evidenceUrl;
+  notes[1].text = "| 個室 |  " + bookingCell + "\t| [詳細](" + evidenceUrl + ") |\n" + claim;
+  notes[2].text = "Q1:予約情報\n" + evidenceUrl + " " + lunchClaim;
+  const raw = structuredClone(notes);
+  const legacy = reviewIndex(notes), extended = reviewIndex(notes, true);
+  assert.deepEqual([...legacy.quotes], [["Q2", { agentId: "gourmet", claim }]]);
+  assert.deepEqual([...extended.quotes], [
+    ...legacy.quotes,
+    ["Q4", { agentId: "market", claim: lunchClaim }],
+    ["Q5", { agentId: "gourmet", claim: bookingCell }],
+    ["Q6", { agentId: "social", claim: lunchClaim }],
+  ]);
+  assert.equal(extended.notes[0], "- Q4:" + lunchClaim + " " + link + "\r\n" + lunchClaim + " " + evidenceUrl);
+  assert.equal(extended.notes[1], "| 個室 |  Q5:" + bookingCell + "\t| [詳細](" + evidenceUrl + ") |\nQ2:" + claim);
+  assert.equal(extended.notes[2], "Q1:予約情報\n" + evidenceUrl + " Q6:" + lunchClaim);
+  assert.deepEqual(notes, raw);
+  assert.ok(buildSynthesisPrompt(qualityInput, notes).includes("Q5:" + bookingCell));
+  assert.ok(!buildSynthesisPrompt(qualityInput, notes, "", [], false).includes("Q5:" + bookingCell));
+});
+
+Deno.test("additional markers skip ambiguous boundaries, code, links, short cells and multi-claim cells", () => {
+  const url = "https://example.test/";
+  const text = [
+    "# " + lunchClaim + " " + url, url + lunchClaim, "[" + lunchClaim + "](" + url + ")",
+    "[[" + lunchClaim + "]](" + url + ")", "記事の抜粋「" + lunchClaim + "」 " + url,
+    "| 料金 | 三千円 |", "| 案内 | " + lunchClaim + lunchClaim + " |",
+    "|" + url + "?q=raw|" + bookingCell + "|",
+    "| 案内 \\| 注意 | " + bookingCell + " |", "| [" + bookingCell + "|店舗](" + url + ") |",
+    "| 個室 | " + bookingCell, "~~~", "| 個室 | " + bookingCell + " |", "~~~",
+    "\x60" + lunchClaim + "\x60 " + url, bookingCell + " " + url, "Q9:" + lunchClaim + " " + url,
+  ].join("\n");
+  const result = reviewIndex([{ id: "social", text }], true);
+  assert.equal(result.notes[0], text);
+  assert.equal(result.quotes.size, 0);
+});
+
+Deno.test("saved v1 and extended pins expand only their own verified quotation maps", async () => {
+  const notes = [{ id: "market", text: claim + "\n" + lunchClaim + " https://example.test/site" }];
+  const legacy = await reviewIndexHash(notes), newer = await reviewIndexHash(notes, true);
+  assert.equal(legacy, "67e91e12ef66799e1944af34327bf31f4280108a2005d6b5c7319b00a95d53fb");
+  assert.notEqual(newer, legacy);
+  const draft = (id: string) => ({ claimReviews: [[id, "conditional", "電話予約の詳細は確認が必要", ["SRC1"]]] });
+  for (const [pin, id, expected] of [[legacy, "Q1", claim], [newer, "Q1", claim], [newer, "Q2", lunchClaim]]) {
+    const wire = draft(id);
+    await expandReviews(wire, notes, pin);
+    assert.deepEqual(wire.claimReviews, [{ agentId: "market", claim: expected, decision: "conditional",
+      reason: "電話予約の詳細は確認が必要", sources: ["SRC1"] }]);
+  }
+  await assert.rejects(() => expandReviews(draft("Q2"), notes, legacy), /原文ID/);
+  await assert.rejects(() => expandReviews(draft("Q3"), notes, newer), /原文ID/);
+  for (const pin of [legacy, newer]) {
+    await assert.rejects(() => expandReviews(draft("Q1"), [{ ...notes[0], text: notes[0].text + " " }], pin), /照合/);
+  }
+  await assert.rejects(() => expandReviews(draft("Q1"), notes, "0".repeat(64)), /照合/);
+  const changed = structuredClone(agents);
+  changed[1].menuInventory![0].price = "1円";
+  const pin = await reviewIndexHash(agents, true);
+  await assert.rejects(() => expandReviews(compact(), changed, pin), /照合/);
+});
