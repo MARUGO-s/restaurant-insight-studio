@@ -14,7 +14,7 @@ export type DirectPageReceipt = {
   truncated?: boolean;
 };
 export type DirectPage = DirectPageReceipt & { text?: string; courseDetailUrls?: string[]; officialHomepage?: string };
-type BrowserRunConfig = { accountId: string; token: string };
+type BrowserRunConfig = { accountId: string; token: string; beforeDispatch: () => Promise<void> };
 type BrowserTiming = { now: () => number; sleep: (milliseconds: number) => Promise<void> };
 type BrowserRateLimit = { waitMs: number; reason: string };
 
@@ -198,9 +198,9 @@ async function fetchPage(kind: DirectPageKind, url: string, get: typeof fetch, t
   return unavailable("本文を取得できませんでした");
 }
 
-function browserRunConfig(accountId: string, token: string): BrowserRunConfig | undefined {
+function browserRunConfig({ accountId, token, beforeDispatch }: BrowserRunConfig): BrowserRunConfig | undefined {
   const account = accountId.trim(), key = token.trim();
-  return /^[0-9a-f]{32}$/i.test(account) && /^[A-Za-z0-9_-]+$/.test(key) ? { accountId: account, token: key } : undefined;
+  return /^[0-9a-f]{32}$/i.test(account) && /^[A-Za-z0-9_-]+$/.test(key) ? { accountId: account, token: key, beforeDispatch } : undefined;
 }
 
 type BrowserResult = {
@@ -380,7 +380,7 @@ export async function loadDirectPages(
 }
 
 function createBrowserFallbacks(get: typeof fetch, renderer: BrowserRunConfig | undefined, deadline: number, timing: BrowserTiming) {
-  const browser = renderer && browserRunConfig(renderer.accountId, renderer.token);
+  const browser = renderer && browserRunConfig(renderer);
   let nextBrowserAt = 0;
   let lastLimit: BrowserRateLimit | undefined;
   return async (results: DirectPage[], minimumMs = 1) => {
@@ -392,6 +392,8 @@ function createBrowserFallbacks(get: typeof fetch, renderer: BrowserRunConfig | 
         const wait = Math.max(0, nextBrowserAt - now);
         const hasTimeAfterCooldown = deadline - now - wait >= minimumMs;
         if (hasTimeAfterCooldown && wait > 0) await timing.sleep(wait);
+        // Recheck the lease after any cooldown, outside renderPage's fetch error handling.
+        if (hasTimeAfterCooldown) await browser.beforeDispatch();
         const remainingMs = Math.floor(deadline - timing.now());
         if (!hasTimeAfterCooldown || remainingMs < minimumMs) {
           const reason = lastLimit?.waitMs === Infinity ? lastLimit.reason : [

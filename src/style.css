@@ -32,7 +32,11 @@ html{scroll-behavior:smooth;scroll-padding-top:100px}body{min-width:320px}.app-s
 
 /* Persisted research progress remains readable alongside the full report. */
 .durable-progress{padding:24px;min-width:0}
-.durable-progress>header{display:flex;justify-content:space-between;align-items:center;gap:18px}
+.run-stop-actions{display:flex;align-items:center;gap:12px;flex-shrink:0}
+.durable-progress .run-stop{border-color:#dcb6aa;color:#993e2c;background:#fffaf8;min-height:44px;white-space:nowrap}
+.durable-progress .run-stop:hover:not(:disabled){background:#fcece7;border-color:#b8654e}
+.durable-progress>header>div:first-child{flex:1 1 240px;min-width:0;overflow-wrap:anywhere}
+.durable-progress>header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:18px}
 .durable-progress h3{font-size:18px;line-height:1.5;margin:6px 0;color:#344a3b}
 .durable-progress header p{font-size:12px;color:#75816e;margin:7px 0 0;font-variant-numeric:tabular-nums}
 .run-guidance{font-size:12px;line-height:1.85;color:#77816f;margin:16px 0}
@@ -58,7 +62,7 @@ html{scroll-behavior:smooth;scroll-padding-top:100px}body{min-width:320px}.app-s
 .run-actions .primary-button{width:auto;min-height:40px;margin:0;padding:10px 17px;font-size:12px}
 .run-check-button{border:1px solid #d5dfcf;background:#fff;color:#52674b;border-radius:6px;padding:10px 17px;font-size:12px;font-weight:600}
 .run-check-button:disabled{opacity:.5;cursor:default}
-@media(max-width:600px){.durable-progress{padding:19px 16px}.durable-progress h3{font-size:16px}.run-job-list{grid-template-columns:minmax(0,1fr)}.run-job{padding:12px}.run-actions{flex-direction:column}.run-actions .primary-button,.run-check-button{width:100%}}
+@media(max-width:600px){.run-stop-actions{width:100%}.durable-progress{padding:19px 16px}.durable-progress h3{font-size:16px}.run-job-list{grid-template-columns:minmax(0,1fr)}.run-job{padding:12px}.run-actions{flex-direction:column}.run-actions .primary-button,.run-check-button{width:100%}}
 @media print{.durable-progress,.live-progress{display:none!important}}
 
 .research-focus-field{margin:22px 0 24px;min-width:0}

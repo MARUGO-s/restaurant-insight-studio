@@ -76,7 +76,7 @@ type TrashResult = { reports: Report[]; nextCursor?: string | null; total?: numb
 type ReportAction = "trash_report" | "restore_report" | "delete_report";
 type ReportState = { state: "active" | "trashed" | "deleted" | "missing"; report?: Report };
 type AnalysisJob = { key: string; status: "pending" | "running" | "done" | "failed"; attempts: number; maxAttempts: number; label: string; error?: string; directPages?: DirectPageReceipt[]; continuationCount?: number };
-type RunState = { status: "running" | "done" | "failed" | "trashed" | "deleted"; progressStage: string; startedAt?: string; deadlineAt?: string; researchFocus?: string; jobs?: AnalysisJob[]; report?: Report; error?: string; canRegenerateSynthesis?: boolean; synthesisRevision?: string };
+type RunState = { status: "cancelled" | "running" | "done" | "failed" | "trashed" | "deleted"; progressStage: string; startedAt?: string; deadlineAt?: string; researchFocus?: string; jobs?: AnalysisJob[]; report?: Report; error?: string; canRegenerateSynthesis?: boolean; synthesisRevision?: string };
 type ActiveRun = { runId: string; startedAt: string; storeName: string; researchFocus?: string; kind?: "analyze" | "merge" };
 const RESEARCH_FOCUS_LIMIT = 2000;
 const RUN_STAGES = [
@@ -154,7 +154,7 @@ function readRunStatus(runId: string, signal: AbortSignal): Promise<RunState> {
     void invoke<RunState>({ action: "run_status", runId }).then((state) => finish(state), (failure) => finish(undefined, failure));
   });
 }
-async function waitForAnalysis(runId: string, signal: AbortSignal, onState: (state: RunState) => void, onConnection: (notice: string) => void): Promise<{ kind: "done"; report: Report } | { kind: "failed" | "unknown" | "trashed" | "deleted" }> {
+async function waitForAnalysis(runId: string, signal: AbortSignal, onState: (state: RunState) => void, onConnection: (notice: string) => void): Promise<{ kind: "done"; report: Report } | { kind: "cancelled" | "failed" | "unknown" | "trashed" | "deleted" }> {
   let deadline = Date.now() + 60 * 60_000;
   let connectionFailures = 0;
   while (Date.now() < deadline) {
@@ -162,7 +162,8 @@ async function waitForAnalysis(runId: string, signal: AbortSignal, onState: (sta
     try {
       const state = await readRunStatus(runId, signal);
       if (signal.aborted) throw new DOMException("Polling cancelled", "AbortError");
-      if (!state || !["running", "done", "failed", "trashed", "deleted"].includes(state.status)) throw new Error("進行状況の応答を確認できませんでした");
+      if (!state || !["running", "done", "failed", "trashed", "deleted", "cancelled"].includes(state.status)) throw new Error("進行状況の応答を確認できませんでした");
+      if (state.status === "cancelled") return { kind: "cancelled" };
       connectionFailures = 0; onState(state); onConnection("");
       if (state.status === "trashed" || state.status === "deleted") return { kind: state.status };
       if (state.status === "done" && state.report && !state.jobs?.some((job) => job.status !== "done")) return { kind: "done", report: state.report };
@@ -208,7 +209,7 @@ function costRunItemLabel(event: CostEvent) {
   return [operationNames[event.operation] ?? event.operation, event.model].filter(Boolean).join(" ");
 }
 
-function RunProgress({ run, state, polling, retrying, busy, notice, onRetry, onRegenerate, onCheck, onClose }: { run: ActiveRun; state: RunState | null; polling: boolean; retrying: boolean; busy: boolean; notice: string; onRetry: () => void; onRegenerate: () => void; onCheck: () => void; onClose: () => void }) {
+function RunProgress({ run, state, polling, retrying, busy, notice, onRetry, onRegenerate, onCheck, onClose, stopping, onStop }: { stopping: boolean; onStop: () => void; run: ActiveRun; state: RunState | null; polling: boolean; retrying: boolean; busy: boolean; notice: string; onRetry: () => void; onRegenerate: () => void; onCheck: () => void; onClose: () => void }) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer); }, []);
   const elapsed = Math.max(0, Math.floor((now - new Date(state?.startedAt || run.startedAt).getTime()) / 1000));
@@ -222,7 +223,11 @@ function RunProgress({ run, state, polling, retrying, busy, notice, onRetry, onR
   const done = jobs.filter((job) => job.status === "done").length;
   const statusNames = { pending: "待機中", running: "調査中", done: "完了", failed: "未完了" };
   return <section className={`panel durable-progress ${failed ? "has-failure" : ""}`} aria-label={isMerge ? "統合の進行状況" : "解析の進行状況"}>
-    <header><div><span className="panel-kicker">{isMerge ? "MERGED REPORT" : "RESEARCH PROGRESS"}</span><h3>{failed ? (isMerge ? "統合が未完了です" : "未完了の調査があります") : notice ? "状況を確認しています" : isMerge ? "保存レポートを突き合わせ、1本にまとめています" : state?.progressStage === "checking" ? "反証を確認し、総合レポートを作成しています" : "専門AIが調査を進めています"}</h3><p>{run.storeName || "店舗分析"} · 経過 {elapsedLabel} · {done}/{jobs.length}段階完了</p></div>{polling && <i className="spinner large"/>}</header>
+    <header><div><span className="panel-kicker">{isMerge ? "MERGED REPORT" : "RESEARCH PROGRESS"}</span><h3>{failed ? (isMerge ? "統合が未完了です" : "未完了の調査があります") : notice ? "状況を確認しています" : isMerge ? "保存レポートを突き合わせ、1本にまとめています" : state?.progressStage === "checking" ? "反証を確認し、総合レポートを作成しています" : "専門AIが調査を進めています"}</h3><p>{run.storeName || "店舗分析"} · 経過 {elapsedLabel} · {done}/{jobs.length}段階完了</p></div>
+      <div className="run-stop-actions">{polling && <i className="spinner large"/>}
+        <button type="button" className="run-check-button run-stop" disabled={busy || retrying || stopping || state?.status === "done"} onClick={onStop}>{stopping ? "中止を確認中…" : "中止してクリア"}</button>
+      </div>
+    </header>
     <p className="run-guidance">{isMerge ? "新しいレポートの統合には OpenAI gpt-6.3-astra を使います。画面を閉じても処理は続き、同じアカウントで開くと進行状況を確認できます。完了すると「統合版」タブに保存されます。" : "調査結果は段階ごとに保存されます。画面を閉じても調査は続き、同じアカウントで開くと進行状況を確認できます。X調査は直近と過去を分けて実行し、再試行を含む解析には30分以上かかる場合があります。"}</p>
     <ResearchFocusNote text={state?.researchFocus ?? run.researchFocus}/>
     {notice && <div className="run-connection-notice" role="status">{notice}</div>}
@@ -359,6 +364,9 @@ export default function App() {
   const trashRequest = useRef(0);
   const reportMutation = useRef(false);
   const runMutation = useRef(false);
+  const [stopping, setStopping] = useState(false);
+  const displayedRun = useRef<string | null>(null);
+  useLayoutEffect(() => { displayedRun.current = activeRun?.runId ?? null; }, [activeRun]);
   const activePoll = useRef<{ runId: string; userId: string; controller: AbortController } | null>(null);
 
   // A back/forward-cached document does not unmount. Clear the visit before it freezes.
@@ -510,6 +518,8 @@ export default function App() {
         else setReportFilter(filter => filter === "hermes" ? "all" : filter);
         setSelectedId(report.id); setTab("report"); setResearchExpanded(false);
         clearActiveRun(userId, run.runId); setActiveRun(null); setRunState(null); setRunNotice("");
+      } else if (result.kind === "cancelled") {
+        clearStoppedRun(userId, run.runId);
       } else if (result.kind === "trashed" || result.kind === "deleted") {
         clearActiveRun(userId, run.runId); setActiveRun(null); setRunState(null);
         setRunNotice(result.kind === "trashed" ? "この解析のレポートはゴミ箱に移動されています。" : "この解析のレポートは完全に削除されています。");
@@ -541,7 +551,7 @@ export default function App() {
       currentUserId.current = nextUserId;
       const epoch = ++authEpoch.current;
       setMergeOpen(false); setMergeSelectedIds([]); setConfirmMixedStores(false);
-      ++reportRevision.current; reportMutation.current = false; runMutation.current = false;
+      ++reportRevision.current; reportMutation.current = false; runMutation.current = false; setStopping(false); displayedRun.current = null;
       setTrashedReports([]); setTrashCount(0); setTrashCursor(null); setTrashLoading(false); setTrashError(""); setBusyReportId(null); setDeleteTarget(null); setReportNotice(null);
       activePoll.current?.controller.abort(); activePoll.current = null;
       setReportsKnown(false); setReports([]); setSelectedId(null); setActiveRun(null); setRunState(null); setRunNotice(""); setWorking(null); setPolling(false); setRetrying(false); setDiscoveringRun(!!nextUserId); setError("");
@@ -717,6 +727,42 @@ export default function App() {
       if (current()) { runMutation.current = false; setRetrying(false); }
     }
   }
+  function clearStoppedRun(userId: string, runId: string) {
+    clearActiveRun(userId, runId); displayedRun.current = null;
+    setActiveRun(null); setRunState(null); setError(""); setResearchExpanded(true); setPage("analysis");
+    setRunNotice("中止して進行表示をクリアしました。保存済みの調査結果と料金記録は残っています。");
+  }
+  async function stopAnalysisRun() {
+    const run = activeRun, userId = session?.user.id, epoch = authEpoch.current;
+    if (!run || !userId || currentUserId.current !== userId || displayedRun.current !== run.runId ||
+        runMutation.current || retrying || working === "question" || runState?.status === "done") return;
+    const current = () => currentUserId.current === userId && authEpoch.current === epoch;
+    runMutation.current = true;
+    let timer: number | undefined;
+    try {
+      const name = run.kind === "merge" ? "レポート統合" : "調査";
+      if (!window.confirm(`「${run.storeName}」の${name}を中止してクリアしますか？\n\nこの処理は再開できません。保存済みの調査結果・レポート・料金記録は残ります。すでに送信手続きに入ったAI処理は続き、料金が発生する場合があります。`) || !current()) return;
+      activePoll.current?.controller.abort(); activePoll.current = null;
+      setStopping(true); setPolling(false); setWorking(null); setRunNotice("");
+      const result = await Promise.race([
+        invoke<{ runId: string; status: string }>({ action: "cancel_run", runId: run.runId, confirm: true }),
+        new Promise<never>((_, reject) => { timer = window.setTimeout(() => reject(new Error("timeout")), 30_000); }),
+      ]);
+      if (!current()) return;
+      if (result?.runId !== run.runId || !["cancelled", "done"].includes(result.status)) throw new Error("Invalid stop receipt");
+      if (result.status === "done") {
+        // The report committed first. Use the regular completion/trash path.
+        void completeAnalysisRun(run, userId);
+      } else {
+        clearStoppedRun(userId, run.runId); setCostRevision(value => value + 1);
+      }
+    } catch {
+      if (current()) setRunNotice("中止できたか確認できません。「進行状況を再確認」で状態を確認してください。");
+    } finally {
+      window.clearTimeout(timer);
+      if (current()) { runMutation.current = false; setStopping(false); }
+    }
+  }
   function closeFailedAnalysisRun() {
     const userId = currentUserId.current;
     if (!userId || runMutation.current || !activeRun || runState?.status !== "failed" || working || polling || retrying || runNotice) return;
@@ -724,7 +770,7 @@ export default function App() {
     setActiveRun(null); setRunState(null); setRunNotice(""); setError(""); setResearchExpanded(true); setPage("analysis");
   }
   async function submitQuestion(event: FormEvent) {
-    event.preventDefault(); if (!selected || !question.trim() || reportMutation.current || working) return;
+    event.preventDefault(); if (!selected || !question.trim() || reportMutation.current || runMutation.current || activePoll.current || working) return;
     const userId = currentUserId.current, epoch = authEpoch.current, reportId = selected.id;
     const current = () => currentUserId.current === userId && authEpoch.current === epoch;
     setWorking("question"); setError("");
@@ -877,7 +923,7 @@ export default function App() {
           {missing.length > 0 && <div className="config-banner"><b>AI APIキーの設定が必要です</b><span>{missing.join("・")}のキーをSupabase DashboardのEdge Functions → Secretsに登録してください。キーはDBテーブルやブラウザーには保存しません。</span></div>}
           {error && <div className="error-banner"><b>{errorTitle}</b><span>{error}</span></div>}
           {!activeRun && runNotice && <div className="run-connection-notice" role="status">{runNotice}</div>}
-          {activeRun && <RunProgress run={activeRun} state={runState} polling={polling} retrying={retrying} busy={working === "question"} notice={runNotice} onRetry={() => { void retryAnalysisRun(); }} onRegenerate={() => { void regenerateSynthesis(); }} onCheck={() => { const userId = currentUserId.current; if (userId && !working && !retrying && !runMutation.current) void completeAnalysisRun(activeRun, userId); }} onClose={closeFailedAnalysisRun}/>}
+          {activeRun && <RunProgress run={activeRun} state={runState} polling={polling} retrying={retrying} busy={working === "question" || stopping} stopping={stopping} onStop={() => { void stopAnalysisRun(); }} notice={runNotice} onRetry={() => { void retryAnalysisRun(); }} onRegenerate={() => { void regenerateSynthesis(); }} onCheck={() => { const userId = currentUserId.current; if (userId && !working && !retrying && !runMutation.current) void completeAnalysisRun(activeRun, userId); }} onClose={closeFailedAnalysisRun}/>}
           {working === "analysis" && !activeRun && <div className="panel live-progress"><div className="spinner large"/><div><b>開始を確認しています</b><span>受付が完了すると、進行状況を表示します。</span></div></div>}
           {selected ? <>
             <section className="report-heading panel"><div><span className="eyebrow">ANALYSIS REPORT · {dateLabel(selected.createdAt)}</span><div className="report-title-row"><h2>{selected.storeName}</h2><ReportSourceBadge report={selected} size="md" /></div><a href={selected.storeUrl} target="_blank" rel="noreferrer">{selected.storeUrl} ↗</a><div className="selected-site-tags">{(selected.selectedSites ?? []).map((site) => <span key={site.id}>{site.name}</span>)}</div></div><div className="report-header-actions"><span className={`complete-badge ${selected.agents.some((agent) => agent.status !== "done") ? "partial-badge" : ""}`}><i/>{selected.agents.some((agent) => agent.status !== "done") ? "一部の調査が未完了" : "レポート作成完了"}</span><div className="report-action-buttons"><button type="button" onClick={() => window.print()}>印刷・PDF保存</button>{!isSharedReport(selected) && <><ReportShareControls key={`${session.user.id}:${selected.id}`} reportId={selected.id} storeName={selected.storeName} disabled={!!busyReportId || working === "question"}/><button type="button" className="report-trash-button" disabled={!!busyReportId || working === "question"} onClick={() => { void changeReport("trash_report", selected); }}><TrashIcon/>ゴミ箱へ移動</button></>}</div></div></section>
@@ -891,7 +937,7 @@ export default function App() {
             {tab === "critique" && <article className="panel report-panel"><div className="panel-kicker">FACT CHECK</div><h3>統合担当による反証・根拠の照合</h3><p className="muted small">専門AIの調査を照合し、採用・修正・保留した判断と理由を示します。同じ資料の転載や同じモデルによる再確認は、独立した証拠として数えません。</p><TextPanel text={selected.critique}/><div className="sources-block"><b>検証時の参照URL</b><SourceLinks sources={selected.critiqueSources}/></div></article>}
             <section className="panel qa-panel"><div className="qa-heading"><div><span className="panel-kicker">REPORT FOLLOW-UP</span><h3>レポートに質問する</h3></div><span>この調査結果を引き継いで回答</span></div>
               <div className="conversation">{selected.followups.map((item,index) => <div className="qa-pair" key={`${item.at}-${index}`}><div className="question-bubble">{item.question}</div><div className="answer-bubble"><TextPanel text={item.answer}/><SourceLinks sources={item.sources}/></div></div>)}</div>
-              <form className="question-form" onSubmit={submitQuestion}><input value={question} onChange={(e) => setQuestion(e.target.value)} placeholder="施策の根拠や優先順位を質問…"/><button disabled={!!working || !!busyReportId || !question.trim()}>{working === "question" ? <i className="spinner"/> : "送信　↗"}</button></form>
+              <form className="question-form" onSubmit={submitQuestion}><input value={question} onChange={(e) => setQuestion(e.target.value)} placeholder="施策の根拠や優先順位を質問…"/><button disabled={!!working || stopping || retrying || !!busyReportId || !question.trim()}>{working === "question" ? <i className="spinner"/> : "送信　↗"}</button></form>
             </section>
           </> : <div className="empty-state panel">{loading ? <><i className="spinner large"/><h2>保存済みレポートを読み込んでいます</h2></> : <><div className="empty-icon">✳</div><h2>お店の次の一手を、根拠から。</h2><p>店舗情報を入力して調査を始めると、専門AIの調査・反証・統合結果がここに表示されます。</p></>}</div>}
           <footer className="disclaimer">Web・SNS上で確認できる範囲の調査結果です。非公開情報や検索対象外の情報は含まれません。数値や営業情報は、実行前に必ず公式情報でご確認ください。</footer>

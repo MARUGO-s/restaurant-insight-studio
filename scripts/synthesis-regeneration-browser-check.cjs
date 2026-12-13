@@ -11,7 +11,7 @@ fs.mkdirSync(out, { recursive: true });
 (async () => {
   const build = await require('esbuild').build({
     stdin: { contents: `import React from 'react'; import {createRoot} from 'react-dom/client'; import App from './src/App'; createRoot(document.getElementById('root')).render(<App/>);`, resolveDir: root, loader: 'tsx' },
-    bundle: true, write: false, format: 'iife', jsx: 'automatic', define: { 'process.env.NODE_ENV': '"production"' },
+    bundle: true, write: false, outdir: out, format: 'iife', jsx: 'automatic', define: { 'import.meta.env.BASE_URL': '"/"', 'process.env.NODE_ENV': '"production"' },
     plugins: [{ name: 'offline-boundaries', setup(b) {
       b.onLoad({ filter: /[/\\]src[/\\]lib[/\\]supabase\.ts$/ }, () => ({ contents: `
         let session={user:{id:'user-a',email:'a@example.test'}};
@@ -22,13 +22,15 @@ fs.mkdirSync(out, { recursive: true });
       b.onLoad({ filter: /[/\\]src[/\\]lib[/\\]api\.ts$/ }, () => ({ contents: `
         window.actions=[];
         window.run={runId:'run-1',startedAt:'2026-01-01T00:00:00Z',storeName:'合成テスト店舗'};
-        window.state={status:'failed',progressStage:'checking',canRegenerateSynthesis:true,synthesisRevision:'response-1',error:'品質検証で停止',jobs:['market','gourmet','social_recent','social_history','synthesis'].map(key=>({key,label:key,status:key==='synthesis'?'failed':'done',attempts:1,maxAttempts:3}))};
+        window.state={status:'failed',progressStage:'checking',canRegenerateSynthesis:true,synthesisRevision:'response-1',error:'品質検証で停止',jobs:['market','gourmet','social_recent','social_history','synthesis'].map(key=>({key,label:({market:'市場・競合調査',gourmet:'グルメ媒体調査',social_recent:'X調査・最近の体験',social_history:'X調査・過去との比較',synthesis:'反証・総合レポート'})[key],status:key==='synthesis'?'failed':'done',attempts:1,maxAttempts:3}))};
         window.paidMode='reject'; window.holdStatus=false;
         export async function invoke(payload){
           window.actions.push(payload);
-          const responses={list:{reports:[]},costs:{costs:[]},health:{configured:{openai:true,gemini:true,xai:true}},active_run:{run:window.run},list_trash:{reports:[],total:0,nextCursor:null}};
+          const responses={list:{reports:window.reports||[]},costs:{costs:[]},health:{configured:{openai:true,gemini:true,xai:true}},active_run:{run:window.run},list_trash:{reports:[],total:0,nextCursor:null}};
           if(responses[payload.action])return responses[payload.action];
           if(payload.action==='run_status'){if(window.holdStatus)return new Promise(resolve=>window.resolveStatus=()=>resolve(structuredClone(window.state)));return structuredClone(window.state)}
+          if(payload.action==='cancel_run')return new Promise(resolve=>window.finishCancel=status=>resolve({runId:payload.runId,status}));
+          if(payload.action==='question')return new Promise(resolve=>window.finishQuestion=()=>resolve({followup:{question:payload.question,answer:'合成回答',sources:[],at:new Date().toISOString()}}));
           if(payload.action==='regenerate_synthesis'){
             if(window.paidMode==='hold')return new Promise((resolve,reject)=>{window.resolvePaid=resolve;window.rejectPaid=()=>reject(new Error('合成試験: 応答不明'))});
             if(window.paidMode==='success')return {runId:payload.runId,status:'running'};
@@ -39,7 +41,7 @@ fs.mkdirSync(out, { recursive: true });
         }`, loader: 'js' }));
     } }],
   });
-  const css = fs.readFileSync(path.join(root, 'src/style.css'), 'utf8').replace(/^@import[^\n]*\n/gm, '');
+  const css = (build.outputFiles.find(f=>f.path.endsWith('.css'))?.text || '') + fs.readFileSync(path.join(root, 'src/style.css'), 'utf8').replace(/^@import[^\n]*\n/gm, '');
   const html = '<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>'+css+'</style><div id="root"></div><script src="/app.js"></script></html>';
   const server = http.createServer((req,res)=>{res.setHeader('Content-Type',req.url==='/app.js'?'text/javascript; charset=utf-8':'text/html; charset=utf-8');res.end(req.url==='/app.js'?build.outputFiles[0].text:html)});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -151,8 +153,78 @@ fs.mkdirSync(out, { recursive: true });
       await page.screenshot({path:path.join(out,`synthesis-consent-${width}.png`),fullPage:true});
     }
     assert.equal(await page.evaluate(()=>window.actions.some(x=>x.action==='analyze')),false,'no new full research');
+    const stop=page.getByRole('button',{name:'中止してクリア',exact:true});
+    const cancelWrites=()=>page.evaluate(()=>window.actions.filter(x=>x.action==='cancel_run'));
+    const progress=page.locator('.durable-progress');
+    assert.equal(await stop.count(),1,'failed runs can be cleared permanently');
+    await page.evaluate(()=>{window.state.status='running';window.state.jobs[4].status='running';window.state.error='';window.run.startedAt=new Date(Date.now()-120000).toISOString();window.state.startedAt=window.run.startedAt});
+    await check.click();await check.waitFor({state:'hidden'});
+    await page.getByText('反証を確認し、総合レポートを作成しています').waitFor();
+    for(const width of [390,768,1440]){
+      await page.setViewportSize({width,height:1000});
+      assert(await stop.isEnabled());
+      assert(await stop.evaluate(b=>b.getBoundingClientRect().right<=innerWidth && b.getBoundingClientRect().left>=0));
+      await progress.screenshot({path:path.join(out,`stop-${width}.png`)});
+    }
+    page.removeAllListeners('dialog');
+    page.once('dialog',async d=>{consent.push(d.message());await d.dismiss()});
+    await stop.click();assert.match(consent.at(-1),/料金/);assert.deepEqual(await cancelWrites(),[]);
+    page.on('dialog',async d=>d.accept());
+    await stop.evaluate(b=>{const click=b[Object.keys(b).find(k=>k.startsWith('__reactProps$'))].onClick;click();click()});
+    await page.waitForFunction(()=>!!window.finishCancel);
+    assert.deepEqual(await cancelWrites(),[{action:'cancel_run',runId:'run-1',confirm:true}]);
+    assert(await progress.isVisible());
+    await page.evaluate(()=>window.finishCancel('unknown'));
+    await check.waitFor();assert(await progress.isVisible());
+    await page.evaluate(()=>{window.holdStatus=true;window.resolveStatus=null});
+    await check.click();await page.waitForFunction(()=>!!window.resolveStatus);
+    await stop.click();await page.evaluate(()=>window.finishCancel('cancelled'));
+    await progress.waitFor({state:'hidden'});
+    await page.evaluate(()=>{window.state.status='failed';window.resolveStatus()});
+    assert.equal(await group.inputValue(),'別アカウントの入力');
+    assert.equal(await page.evaluate(()=>localStorage.getItem('restaurantInsightActiveRun:user-c')),null);
+    assert(await page.locator('form.form-panel .primary-button').isEnabled());
+    assert.equal((await cancelWrites()).length,2);
+    // Switching accounts while the server is deciding must not clear another run.
+    await page.evaluate(()=>{window.holdStatus=false;window.run={...window.run,kind:'merge',runId:'merge-1'};window.changeUser('user-d')});
+    await page.getByText('統合が未完了です').waitFor();
+    await stop.click();
+    await page.waitForFunction(()=>window.actions.filter(a=>a.action==='cancel_run').length===3,null,{timeout:2500});
+    await page.evaluate(()=>{
+      window.reports=[{id:'saved',storeName:'保存済み店舗',storeUrl:'https://example.test',groupName:null,createdAt:window.run.startedAt,agents:[],critique:'',critiqueSources:[],report:'保存済み',reportSources:[],followups:[]}];
+      window.oldCancel=window.finishCancel;window.run={...window.run,runId:'merge-2'};window.changeUser('user-e');
+    });
+    await page.waitForFunction(()=>window.actions.some(a=>a.action==='run_status' && a.runId==='merge-2'));
+    await page.evaluate(()=>window.oldCancel('cancelled'));
+    await page.getByText('統合が未完了です').waitFor();
+    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('restaurantInsightActiveRun:user-e')).runId),'merge-2');
+    const form=page.locator('.question-form'),send=form.locator('button');
+    const questions=()=>page.evaluate(()=>window.actions.filter(a=>a.action==='question'));
+    await form.locator('input').fill('優先順位は？');assert(await send.isEnabled());
+    await form.evaluate(f=>{window.queuedSubmit=f[Object.keys(f).find(k=>k.startsWith('__reactProps$'))].onSubmit});
+    await stop.click();
+    await page.waitForFunction(()=>window.actions.filter(a=>a.action==='cancel_run').length===4,null,{timeout:2500});
+    assert.equal((await cancelWrites()).at(-1).runId,'merge-2');
+    await page.getByText('中止を確認中…',{exact:true}).waitFor();
+    const disabledWhileStopping=await send.isDisabled();
+    await page.evaluate(()=>{void window.queuedSubmit({preventDefault(){}})});
+    const pendingQuestions=await questions();
+    // A completed report wins. Refetch the real terminal state, not a cancellation message.
+    await page.evaluate(()=>{window.state.status='trashed';window.finishCancel('done')});
+    await page.getByText('この解析のレポートはゴミ箱に移動されています。').waitFor();
+    await send.click();
+    assert.deepEqual(await questions(),[{action:'question',reportId:'saved',question:'優先順位は？'}],'completion must not permit a duplicate paid question');
+    assert.deepEqual(pendingQuestions,[],'queued form submission blocked while stopping');
+    assert(disabledWhileStopping,'question button disabled while stopping');
+    await page.evaluate(()=>window.finishQuestion());await page.getByText('合成回答',{exact:true}).waitFor();
+    await page.evaluate(()=>{window.reports=[]});
+    await page.evaluate(()=>{window.run={...window.run,runId:'merge-3'};window.state.status='cancelled';window.changeUser('user-f')});
+    await page.getByText(/中止して進行表示をクリアしました/).waitFor();
+    assert.equal(await page.evaluate(()=>localStorage.getItem('restaurantInsightActiveRun:user-f')),null);
+    assert.equal((await cancelWrites()).length,4,'remote cancellation does not send another write');
+    assert.equal(await page.evaluate(()=>window.actions.some(a=>['analyze','merge_reports','merge_selected_hermes_v1'].includes(a.action))),false);
     assert.deepEqual(errors,[]);assert.deepEqual(blocked,[]);
-    const result={passed:true,checks:['actual App consent/cancel','synchronous duplicate and overlapping action guards','unknown response and reload UUID reuse','completed revision rotation','account isolation and stale reply','draft preservation','capability/revision gating','ordinary retry payload unchanged','post-write status polling without auto-regeneration','storage failure closed','390/768/1440px bounds'],realBusinessRequests:0};
+    const result={passed:true,checks:['stop during polling, decline and duplicate','unknown receipt, draft and stale poll','merge stop, account change, completion wins and remote cancellation','paid question blocked during stop and sent once after completion','actual App consent/cancel','synchronous duplicate and overlapping action guards','unknown response and reload UUID reuse','completed revision rotation','account isolation and stale reply','draft preservation','capability/revision gating','ordinary retry payload unchanged','post-write status polling without auto-regeneration','storage failure closed','390/768/1440px bounds'],realBusinessRequests:0};
     fs.writeFileSync(path.join(out,'synthesis-ui-result.json'),JSON.stringify(result,null,2));
     console.log(JSON.stringify(result));
   } finally {if(browser)await browser.close();await new Promise(resolve=>server.close(resolve))}

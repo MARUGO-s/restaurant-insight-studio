@@ -11,7 +11,7 @@ const courseDetailUrl = courseUrl + "266358552";
 const courseDetailSelector = "#rstdtl_party_dtl .course-dtl";
 const mapsUrl = "https://www.google.com/maps/place/Bistro+CAVA+CAVA/data=!1s0x11:0x22";
 const selectedTabelog = [{ id: "tabelog", name: "食べログ", url: storeUrl }];
-const renderer = { accountId: "abcdef0123456789abcdef0123456789", token: "browser-test-token" };
+const renderer = { accountId: "abcdef0123456789abcdef0123456789", token: "browser-test-token", beforeDispatch: async () => {} };
 const scrapeUrl = `https://api.cloudflare.com/client/v4/accounts/${renderer.accountId}/browser-rendering/scrape?cacheTTL=0`;
 const displayedCourse = "Bコース 全6品\n前菜からデザートまで全8品をご用意します。\n8,800円\n2名様から";
 const browserPageTitle = "ビストロ サヴァサヴァ 掲載情報";
@@ -771,6 +771,46 @@ Deno.test("the gourmet worker supplies original page text to Gemini and preserve
   }
 });
 
+for (const phase of ["first send", "429 cooldown"]) for (const failure of ["cancelled", "RPC error"]) {
+  Deno.test(`gourmet browser lease: ${failure} at ${phase} prevents dispatch`, async () => {
+    const previousFetch = globalThis.fetch, previousTimeout = globalThis.setTimeout;
+    const settings = { RESTAURANT_BROWSER_ACCOUNT_ID: renderer.accountId, RESTAURANT_BROWSER_API_TOKEN: renderer.token, GEMINI_API_KEY: "test-key" };
+    const saved = Object.keys(settings).map(key => [key, Deno.env.get(key)] as const);
+    const { db, costReservations, outputs } = gourmetDatabase();
+    const direct = directFetch({ [officialUrl]: () => new Response(null, { status: 503 }) });
+    const browser = browserFetch(direct, () => phase === "429 cooldown" ? browserRateLimit("17") : new Response(null, { status: 503 }));
+    let stopped = phase === "first send";
+    const checks: unknown[] = [];
+    const workerDb = { ...db, async rpc(method: string, args: unknown) {
+      if (method === "restaurant_insight_checkpoint_job") {
+        checks.push(args);
+        if (stopped) return failure === "cancelled" ? { data: false, error: null } : { data: null, error: { message: "checkpoint failed" } };
+      }
+      return db.rpc(method, args);
+    } };
+    try {
+      for (const [key, value] of Object.entries(settings)) Deno.env.set(key, value);
+      globalThis.fetch = browser.get;
+      globalThis.setTimeout = ((callback: () => void, ms: number) => {
+        if (ms > 0 && ms <= 17_000 && browser.calls.length) return previousTimeout(() => { stopped = true; callback(); }, 0);
+        return previousTimeout(callback, ms);
+      }) as typeof setTimeout;
+      await executeJob(workerDb, { id: "job", job_key: "gourmet", lease_token: "lease", attempts: 1, output: {} }, {
+        id: "run", user_id: "owner", input: { storeName: "BistroCAVACAVA", storeUrl: officialUrl, selectedSites: [] },
+      });
+      assert.deepEqual(browser.calls, phase === "first send" ? [] : [officialUrl]);
+      assert.deepEqual(direct.calls, [officialUrl]);
+      assert.deepEqual(checks, Array(browser.calls.length + 1).fill({ p_job_id: "job", p_lease_token: "lease", p_output: {} }));
+      assert.match(outputs[0].p_error, failure === "cancelled" ? /実行枠/ : /checkpoint failed/);
+      assert.equal(costReservations.length, 0);
+    } finally {
+      globalThis.fetch = previousFetch;
+      globalThis.setTimeout = previousTimeout;
+      for (const [key, value] of saved) value === undefined ? Deno.env.delete(key) : Deno.env.set(key, value);
+    }
+  });
+}
+
 Deno.test("the gourmet worker checkpoints browser evidence before sending its text, URL, and time to Gemini", async () => {
   const previousFetch = globalThis.fetch;
   const testEnv = {
@@ -789,7 +829,8 @@ Deno.test("the gourmet worker checkpoints browser evidence before sending its te
     if (url.hostname !== "generativelanguage.googleapis.com") return browser.get(target, options);
     assert.equal(new Headers(options?.headers).get("x-goog-api-key"), testEnv.GEMINI_API_KEY);
     assert.equal(new Headers(options?.headers).has("authorization"), false);
-    const checkpointed = checkpoints[0]?.p_output?.directPages?.find((page: { kind: string }) => page.kind === "tabelog-store");
+    assert.deepEqual(checkpoints[0]?.p_output, {});
+    const checkpointed = checkpoints[1]?.p_output?.directPages?.find((page: { kind: string }) => page.kind === "tabelog-store");
     assert.equal(checkpointed?.method, "browser");
     assert.match(checkpointed?.text ?? "", /貸切[\s：:]*不可/);
     const payload = JSON.parse(String(options?.body));

@@ -916,6 +916,13 @@ async function savedSynthesis(meter: MeterContext, saved: any): Promise<Synthesi
   }
   return null;
 }
+function browserRenderer(checkpoint: MeterContext["checkpoint"]) {
+  return checkpoint && {
+    accountId: env("RESTAURANT_BROWSER_ACCOUNT_ID"), token: env("RESTAURANT_BROWSER_API_TOKEN"),
+    beforeDispatch: () => checkpoint({}),
+  };
+}
+
 // The job checkpoint is written under the current lease, never supplied by the
 // generated report. Reserve the pass before I/O, including negative results.
 async function checkCourseCitations(missing: string[], legacy: string[], directPages: DirectPage[], draft: SynthesisDraft,
@@ -951,9 +958,7 @@ async function checkCourseCitations(missing: string[], legacy: string[], directP
   const [publicPages, hpPages, courseDetailVerification] = await Promise.all([
     verifyLegacyPages(legacy),
     verifyHotpepperCourses(missing, draft.toolSources),
-    verifyTabelogCourseSources(missing, directPages, {
-      accountId: env("RESTAURANT_BROWSER_ACCOUNT_ID"), token: env("RESTAURANT_BROWSER_API_TOKEN"),
-    }),
+    verifyTabelogCourseSources(missing, directPages, browserRenderer(checkpoint)),
   ]);
   const receipts = { publicPages, hpPages, courseDetailVerification };
   if (publicPages.length || hpPages.length || courseDetailVerification.length) await checkpoint?.({ courseSourceCheck: { ...key, ...receipts } });
@@ -1557,6 +1562,7 @@ async function getRunStatus(db: any, userId: string, runId: string) {
   if (!/^[0-9a-f-]{36}$/i.test(runId)) throw new Error("分析IDが不正です");
   const { data: run, error } = await db.from("restaurant_insight_runs").select("id,status,progress_stage,error_message,started_at,deadline_at,input,report_deleted_at").eq("id", runId).eq("user_id", userId).single();
   if (error || !run) throw new Error("分析の実行状態が見つかりません");
+  if (run.status === "cancelled") return { status: "cancelled", progressStage: "failed", canRegenerateSynthesis: false, synthesisRevision: null };
   if (run.report_deleted_at) return { status: "deleted", progressStage: "done", startedAt: run.started_at, canRegenerateSynthesis: false, synthesisRevision: null };
   const admin = serviceDb();
   const { data: jobs, error: jobsError } = await admin.from("restaurant_insight_jobs").select("job_key,status,attempts,max_attempts,error_message,started_at,finished_at,output").eq("run_id", runId).order("created_at");
@@ -1614,9 +1620,7 @@ async function executeJob(db: any, job: any, run: any) {
     else if (job.job_key === "gourmet") {
       const gourmetMeter = meter("gourmet_research");
       const previousPages = Array.isArray(job.output?.directPages) ? job.output.directPages : [];
-      const directPages = await loadDirectPages(run.input.storeUrl, run.input.selectedSites, fetch, previousPages, {
-        accountId: env("RESTAURANT_BROWSER_ACCOUNT_ID"), token: env("RESTAURANT_BROWSER_API_TOKEN"),
-      });
+      const directPages = await loadDirectPages(run.input.storeUrl, run.input.selectedSites, fetch, previousPages, browserRenderer(gourmetMeter.checkpoint));
       await gourmetMeter.checkpoint!({ directPages });
       output = await geminiResearch(prompts.gourmet + previous, gourmetMeter, directPages);
     }
@@ -1812,6 +1816,13 @@ export async function handleApi(req: Request) {
       return share ? json({ token: share.token }) : json({ error: "レポートが見つかりません。" }, 404);
     }
     if (input.action === "health") return json({ configured: { openai: !!env("OPENAI_API_KEY"), gemini: !!env("GEMINI_API_KEY"), xai: !!env("XAI_API_KEY") } });
+    if (input.action === "cancel_run") {
+      if (input.confirm !== true || Object.keys(input).length !== 3) throw new Error("対象の解析と中止の確認が必要です。");
+      const runId = reportIdFor(input.runId).toLowerCase();
+      const receipt = await rpc(serviceDb(), "restaurant_insight_cancel_run", { p_run_id: runId, p_user_id: userId });
+      if (receipt?.runId !== runId || !["cancelled", "done"].includes(receipt.status)) throw new Error("中止の結果を確認できませんでした。");
+      return json({ runId, status: receipt.status });
+    }
     if (input.action === "active_run") {
       const { data: run, error } = await db.from("restaurant_insight_runs").select("id,started_at,input").eq("user_id", userId).eq("status", "running").order("started_at", { ascending: false }).limit(1).maybeSingle();
       if (error) throw error;
@@ -1873,7 +1884,8 @@ export async function handleApi(req: Request) {
       }
       if (input.action === "retry_run") {
         const runId = clean(input.runId, 64);
-        await rpc(costDb, "restaurant_insight_retry_run", { p_run_id: runId, p_user_id: userId });
+        const result = await rpc(costDb, "restaurant_insight_retry_run", { p_run_id: runId, p_user_id: userId });
+        if (result?.status === "cancelled") return json({ runId, status: "cancelled" });
         await rpc(costDb, "restaurant_insight_dispatch_jobs");
         return json({ runId, status: "running" }, 202);
       }

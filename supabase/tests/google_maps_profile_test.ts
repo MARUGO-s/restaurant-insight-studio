@@ -8,7 +8,7 @@ const mapsUrl = storeCatalog.find((store) => store.name === "ビストロ サヴ
 const name = "ビストロ サヴァサヴァ";
 const address = "東京都新宿区荒木町1-2";
 const selected = (url = mapsUrl) => [{ id: "google_maps", url }];
-const renderer = { accountId: "abcdef0123456789abcdef0123456789", token: "browser-test-token" };
+const renderer = { accountId: "abcdef0123456789abcdef0123456789", token: "browser-test-token", beforeDispatch: async () => {} };
 
 function html(markup: string) {
   return new Response(markup, { headers: { "Content-Type": "text/html; charset=utf-8" } });
