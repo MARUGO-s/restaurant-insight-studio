@@ -267,6 +267,39 @@ for(const table of productTables.slice(1)) {
   for(const label of ['未確認商品','商品ページ','500円','要予約','掲載媒体','出典未確認']) assert(table.includes(label),label);
 }
 assert(productTables[1].includes('理由')&&productTables[1].includes('確認先'));
+// The gourmet note can compare products by number without copying their complete table.
+const referenceSummary='商品番号から価格・提供条件・照合結果を確認';
+const numberedNote='M2とM3は利用条件が異なる。';
+const numberedReport={keyFindings:[],productInventory:[
+  {...productReferences.productInventory[0],source:exactUrl},
+  {...embeddedProduct,reviewStatus:'unverified'},
+  productReferences.productInventory[1],
+],originalProductInventory:[
+  {...productReferences.originalProductInventory[0],source:suspect},
+  embeddedProduct,productReferences.productInventory[1],
+]};
+const renderNumbered=(text,doc=numberedReport,id='gourmet')=>render(agentModule.exports.AgentsTab,{selected:{
+  report:JSON.stringify(doc),agents:[{...syntheticAgent,id,text}],
+}});
+const numberedHtml=renderNumbered(numberedNote);
+const summaryIndex=numberedHtml.indexOf('<details class="sources-block"><summary>'+referenceSummary+'</summary>');
+const noteIndex=numberedHtml.indexOf('<section><h4>原調査の全文');
+assert(summaryIndex>=0 && noteIndex>summaryIndex,'the table starts collapsed before the original note');
+const lookupHtml=numberedHtml.slice(summaryIndex,noteIndex);
+for(const label of ['M2 · '+breadCourse,'訂正して採用','8,500円','2名以上・事前予約','M3 · 未確認商品',
+  'M4 · '+pairingCourse,'専門調査の商品原記録（未検証・訂正前）','訂正前の名称','出典未確認']) {
+  assert(lookupHtml.includes(label),label);
+}
+assert(lookupHtml.includes('href="'+exactUrl+'"')&&!numberedHtml.includes(suspect),'no unverified links or embedded URLs in the lookup');
+assert(numberedHtml.slice(noteIndex).includes('<p>'+numberedNote+'</p>'),'the original note keeps the exact product IDs');
+assert(renderNumbered('Ｍ２の予約条件').includes(referenceSummary));
+for(const html of [
+  renderNumbered('商品番号なし'),renderNumbered('AM2とM20、https://example.test/M2'),
+  renderNumbered(numberedNote,numberedReport,'market'),renderNumbered(numberedNote,numberedReport,'social'),
+  renderNumbered(numberedNote,{...numberedReport,originalProductInventory:undefined}),
+  renderNumbered(numberedNote,{...numberedReport,originalProductInventory:[]}),
+  renderNumbered(numberedNote,{...numberedReport,productInventory:[]}),referencesHtml,
+]) assert(!html.includes(referenceSummary),'the lookup needs a matching gourmet note and both inventories');
 const agentsHtml=renderAgents(reviewedClaims);
 assert(agentsHtml.includes('専門AIの原調査（未検証の主張を含む）'),'agent originals must be labeled unverified');
 assert(agentsHtml.includes('API応答取得≠全主張検証'));
@@ -348,7 +381,7 @@ const sharedHtml=render(SharedReportDocument,{data:{storeName:'閲覧用ビス�
 assert(sharedHtml.includes('閲覧用ビストロ &lt;script&gt;')&&sharedHtml.includes('2026年11月20日 14:00'));
 assert(sharedHtml.includes(`<p>M2（${breadCourse}）・M４（${pairingCourse}）の承認原稿`));
 assert(sharedHtml.includes('href="https://example.com/courses/M4"')&&sharedHtml.includes('href="#report-details"'));
-for(const label of ['ログイン','API料金','ゴミ箱','専門AIの原調査','訂正前の名称']) assert(!sharedHtml.includes(label),label);
+for(const label of ['ログイン','API料金','ゴミ箱','専門AIの原調査','訂正前の名称',referenceSummary]) assert(!sharedHtml.includes(label),label);
 assert(render(SharedReportPage,{baseUrl:'https://example.com',token:null}).includes('この共有リンクではレポートを閲覧できません。'));
 const lockedShare=render(SharedReportPage,{baseUrl:'https://example.com',token:shareToken});
 assert(lockedShare.includes('type="password"') && lockedShare.includes('レポートを開く'));

@@ -136,3 +136,38 @@ Deno.test("Japanese citation annotations stop at opening full-width delimiters w
   assert.doesNotThrow(() => validateReportQuality(report, qualityInput, [evidenceUrl, lunch]));
   assert.deepEqual(sourceUrls("https://example.test/item%EF%BC%88a%EF%BC%89?item=1"), ["https://example.test/item%EF%BC%88a%EF%BC%89?item=1"]);
 });
+
+Deno.test("compact menu rows and legacy objects preserve every plan, note and exact source in order", () => {
+  const text = "同名プランの曜日・料金は異なる。\n\n**予約条件** は媒体ごとに照合した。";
+  const retrieved = ["https://shop.test/menu?plan=weekend", "https://shop.test/menu?plan=weekday"];
+  const direct = "https://listing.test/course/10?view=full&party=1";
+  const entries = [
+    { name: "季節のコース", price: "6,600円（税込）", conditions: "平日 2名～・前日まで", site: "公式", source: retrieved[1] },
+    { name: "季節のコース", price: "8,800円（税込）", conditions: "土日 4名～・飲み放題付", site: "公式", source: retrieved[0] },
+    { name: "季節のコース（貸切）", price: "未確認", conditions: "20～30名\n要相談", site: "予約媒体", source: direct },
+  ];
+  const tuples = entries.map((p, i) => [p.name, p.price, p.conditions, p.site, ["P2", "P1", direct][i]]);
+  const expected = { text, menuInventory: entries.map((entry, i) => ({ id: `M${i + 1}`, ...entry })) };
+  const wrap = (rows: unknown[]) => `${text}\n<MENU_INVENTORY>${JSON.stringify(rows)}</MENU_INVENTORY>`;
+  assert.deepEqual(parseMenuInventory(wrap(tuples), retrieved), expected);
+  assert.deepEqual(parseMenuInventory(wrap(entries), retrieved), expected);
+  assert.deepEqual(parseMenuInventory(wrap(entries)), expected);
+  assert.deepEqual(parseMenuInventory(wrap([tuples[2]])).menuInventory, [{ id: "M1", ...entries[2] }]);
+});
+
+Deno.test("invalid menu rows fail the entire inventory without guessing a page or accepting unsafe URLs", () => {
+  const valid = ["夜のコース", "8,800円", "2名から", "公式", evidenceUrl];
+  const document = (row: unknown) => `本文\n<MENU_INVENTORY>${JSON.stringify([valid, row])}</MENU_INVENTORY>`;
+  const plan = (ref: unknown) => [...valid.slice(0, 4), ref];
+  const retrieved = [evidenceUrl];
+  for (const ref of ["P0", "P01", "P2", "P1x", "p1", "P-1", "", " ", null, 1, "javascript:void(0)", "data:text/plain,x", "https://user:pass@shop.test/"]) {
+    assert.throws(() => parseMenuInventory(document(plan(ref)), retrieved), /商品一覧/);
+  }
+  for (const row of [valid.slice(0, 4), [...valid, "余分"], ...[0, 1, 2, 3].map(i => valid.with(i, "　"))]) {
+    assert.throws(() => parseMenuInventory(document(row), retrieved), /商品一覧/);
+  }
+  assert.throws(() => parseMenuInventory(document(plan("P1"))), /商品一覧/);
+  assert.throws(() => parseMenuInventory(document(plan("P1")), ["javascript:void(0)"]), /商品一覧/);
+  const legacy = { name: "昼のコース", price: "未確認", conditions: "平日限定", site: "公式", source: "P1" };
+  assert.throws(() => parseMenuInventory(`<MENU_INVENTORY>${JSON.stringify([legacy])}</MENU_INVENTORY>`, retrieved), /商品一覧/);
+});

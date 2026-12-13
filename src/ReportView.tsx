@@ -281,11 +281,29 @@ export function recordedLinks(agent: { id: string; sources: string[]; toolSource
   const pages = agent.directPages?.filter(p => p.status === "retrieved" && p.retrievedAt).map(p => p.url) ?? [];
   return [...new Set([...strings(agent.toolSources), ...pages])];
 }
+function GourmetProductReferences({ text, report }: { text: string; report: ReportDocument | null }) {
+  const products = report?.productInventory, originals = report?.originalProductInventory;
+  if (!products?.length || !originals?.length) return null;
+  const ids = new Set(text.replace(proseUrl, " ").match(productIdPattern)?.map(id => id.normalize("NFKC")));
+  if (!products.some(product => product.id && ids.has(product.id.normalize("NFKC")))) return null;
+
+  // Keep citations in the reviewed source column, separate from free-form product metadata.
+  const mask = (value: string) => value.replace(proseUrl, "〔出典未確認〕");
+  const forTable = (p: Product): Product => ({
+    ...p, id: p.id && mask(p.id), name: mask(p.name), price: mask(p.price), conditions: mask(p.conditions),
+    site: mask(p.site), reviewReason: p.reviewReason && mask(p.reviewReason),
+  });
+  return <details className="sources-block">
+    <summary>商品番号から価格・提供条件・照合結果を確認</summary>
+    <ReviewedInventory products={products.map(forTable)} originals={originals.map(forTable)}/>
+  </details>;
+}
 export function SpecialistResearch({ text, sources = [], agentId, reportText, error }: { text: string; sources?: string[]; agentId: string; reportText: string; error?: string }) {
   const recorded = new Set(sources);
   const visibleText = text.replace(proseUrl,
     url => recorded.has(url) ? url : "〔出典未確認〕");
-  const reviews = parseReport(reportText)?.claimReviews?.filter((review) => review.agentId === agentId) || [];
+  const report = parseReport(reportText);
+  const reviews = report?.claimReviews?.filter((review) => review.agentId === agentId) || [];
   const decisions: Record<string, string> = { supported: "統合時に採用", conditional: "条件付きで採用", unverified: "未確認", rejected: "採用せず" };
   return <>
     <h3>専門AIの原調査（未検証の主張を含む）</h3>
@@ -296,6 +314,7 @@ export function SpecialistResearch({ text, sources = [], agentId, reportText, er
       </RecordedInlineUrls.Provider>
     )}</div></section> : <p className="report-reading-note">この担当の主張別の採否記録はありません。原文は検証済みとは扱わず、統合での採用・棄却も推測しません。</p>}
     {error && <p className="agent-error">{error}</p>}
+    {agentId === "gourmet" && <GourmetProductReferences text={text} report={report}/>}
     <section><h4>原調査の全文（未検証の主張を含む）</h4>{visibleText !== text && <p className="muted">取得記録のないリンクは「出典未確認」と表示しています。</p>}<RecordedInlineUrls.Provider value={recorded}><TextPanel text={visibleText}/></RecordedInlineUrls.Provider></section>
   </>;
 }

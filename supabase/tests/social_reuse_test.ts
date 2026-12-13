@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
-import { type Baseline, COVERAGE_TOPICS, researchKey, planSocialResearch, parseDelta, mergeDelta, evidenceKey, reuseInfo, updateSummary } from "../functions/restaurant-analysis/social-reuse.ts";
-import { socialResearch, loadSocialBaseline, buildSynthesisPrompt } from "../functions/restaurant-analysis/core.ts";
+import { type Baseline, COVERAGE_TOPICS, researchKey, planSocialResearch, parseDelta, mergeDelta, evidenceKey, reuseInfo, updateSummary, deltaInstructions } from "../functions/restaurant-analysis/social-reuse.ts";
+import { buildResearchPrompts, socialResearch, loadSocialBaseline, buildSynthesisPrompt } from "../functions/restaurant-analysis/core.ts";
 const input = { storeName: "対象店", storeUrl: "https://store.example/", groupName: "系列", selectedSites: [{ id: "tabelog", name: "食べログ", url: "https://tabelog.com/test/" }] };
 const source = "https://x.com/visitor/status/123";
 const baseText = "2026-10-20 料理への好意と接客の反例。価格と予約条件は未確認。古い声を現在と断定しない。".repeat(30);
@@ -75,9 +75,9 @@ Deno.test("merge preserves baseline verbatim, contrary evidence and every source
   assert.equal(evidenceKey("https://x.com/i/status/456"), "x:456");
 });
 
-function database() {
+function database(b = base(), scope = "social_recent") {
   const queries: { table: string; filters: any[] }[] = [], costs: any[] = [];
-  const b = base(); b.startedAt = new Date(Date.now() - 3600000).toISOString();
+  b.startedAt = new Date(Date.now() - 3600000).toISOString();
   const db = { from(table: string) {
     const filters: any[] = []; queries.push({ table, filters });
     const q: any = { select() { return q; }, eq(k: string, v: any) { filters.push([k, v]); return q; },
@@ -87,7 +87,7 @@ function database() {
       then(resolve: any, reject: any) {
         const data = table === "restaurant_insight_reports" ? [{ id: b.reportId, run_id: b.runId, user_id: "owner", deleted_at: null }]
           : table === "restaurant_insight_runs" ? { id: b.runId, user_id: b.userId, input, started_at: b.startedAt, status: "done", report_deleted_at: null }
-          : table === "restaurant_insight_jobs" ? [{ job_key: "social_recent", status: "done", output: b.output }] : null;
+          : table === "restaurant_insight_jobs" ? [{ job_key: scope, status: "done", output: b.output }] : null;
         return Promise.resolve({ data, error: null }).then(resolve, reject);
       } };
     return q;
@@ -158,4 +158,105 @@ Deno.test("synthesis distinguishes unread detail links from retrieved parent-pag
   const prompt = buildSynthesisPrompt(input, []);
   assert.ok(prompt.includes("取得に失敗した個別口コミや再確認用URLはsourcesに入れず"));
   assert.ok(prompt.includes("その取得済みトップページを出典とし"));
+});
+
+Deno.test("delta prompts retain both search windows and one complete audit even for no new posts", () => {
+  for (const scope of ["social_recent", "social_history"] as const) {
+    const b = base();
+    const plan = planSocialResearch(input, "owner", scope, now(), b);
+    const prompt = deltaInstructions(plan, scope);
+    assert.ok(prompt.includes(baseText));
+    assert.match(prompt, /X検索を必ず/);
+    assert.match(prompt, /200字以上/);
+    assert.match(prompt, /反例/);
+    if (scope === "social_recent") assert.match(prompt, /2026-10-25 00:00以上〜2026-11-02 00:00未満/);
+    else assert.match(prompt, /2025-11-01 00:00より前/);
+    const auditLines = prompt.split("\n").filter(line => line.includes("<DELTA_AUDIT>"));
+    assert.equal(auditLines.length, 1);
+    assert.match(auditLines[0], /^<DELTA_AUDIT>\{.*\}<\/DELTA_AUDIT>$/);
+    assert.ok(parseDelta("あ".repeat(200) + auditLines[0]));
+    assert.equal(parseDelta("あ".repeat(199) + auditLines[0]), null);
+  }
+});
+
+Deno.test("delta request omits only exact visible URLs from the appendix and retains the original evidence", async () => {
+  const b = base();
+  const query = "https://x.com/visitor/status/234?s=20&ref=y";
+  const ambiguous = ["345", "456", "567", "678", "789", "890"].map(id => "https://x.com/visitor/status/" + id);
+  const unrecorded = "https://example.test/guessed";
+  b.output.text += `\n[原文](${source})\n${query}。\n${ambiguous[0]}. ${ambiguous[1]}?s=20 ${ambiguous[2]}8 ` +
+    `https://twitter.com/visitor/status/678 https://example.test/?target=${ambiguous[4]} prefix${ambiguous[5]} ${unrecorded}`;
+  const recorded = [source, query, ...ambiguous];
+  b.output.toolSources = [...recorded];
+  b.output.sources = [...recorded, unrecorded];
+  const d = database(b), before = structuredClone(b.output);
+  await withProvider([{ text: audited() }], async requests => {
+    const result = await socialResearch(d.db, run(), { job_key: "social_recent", attempts: 1 }, "調査",
+      { costDb: d.db, userId: "owner", operation: "social_recent" });
+    assert.equal(requests.length, 1);
+    const prompt = requests[0].input[1].content;
+    for (const visible of [source, query]) assert.equal(prompt.split(visible).length, 2);
+    assert.ok(prompt.includes(JSON.stringify(ambiguous)));
+    assert.ok(prompt.includes("〔出典未確認〕") && !prompt.includes(unrecorded));
+    assert.deepEqual(b.output, before);
+    assert.ok(result.text.startsWith(before.text));
+    assert.deepEqual(result.toolSources, recorded);
+  });
+});
+
+Deno.test("both X windows retain tools and counterexamples, and only a full run gets a length target", async () => {
+  for (const scope of ["social_recent", "social_history"] as const) {
+    const prompt = buildResearchPrompts({ ...input, researchFocus: "宴会の反例を確認", referencePrompt: "\n資料の条件" }).social;
+    for (const full of [true, false]) {
+      await withProvider([{ text: full ? baseText : audited() }], async requests => {
+        const d = database(base(), scope);
+        const result = await socialResearch(d.db, run(), { job_key: scope, attempts: full ? 2 : 1 }, prompt,
+          { costDb: d.db, userId: "owner", operation: scope });
+        assert.equal(requests.length, 1);
+        const body = requests[0];
+        assert.equal(result.status, "done");
+        assert.equal(result.reuse?.mode, full ? "full" : "incremental");
+        assert.equal(body.max_turns, 4);
+        assert.equal(body.max_output_tokens, 7000);
+        assert.equal(body.reasoning.effort, "low");
+        assert.deepEqual(body.tools.map((t: any) => t.type), ["x_search", "web_search"]);
+        assert.equal(!!body.tools[0].from_date, scope === "social_recent");
+        assert.ok(body.tools[0].to_date);
+        const sent = body.input.map((message: { content: string }) => message.content).join("\n");
+        for (const label of ["X検索を必ず", "反例", "利用場面", "プロフィール", "同じ投稿の再取得", "投稿ごとに一度", "資料の条件", "宴会の反例を確認"]) {
+          assert.ok(sent.includes(label), label);
+        }
+        assert.equal(sent.includes("2,000〜4,000字"), full);
+        assert.equal(sent.includes("200字以上"), !full);
+        assert.equal(sent.includes("<DELTA_AUDIT>"), !full);
+      });
+    }
+  }
+});
+
+Deno.test("Grok shares only an owner-specific prompt prefix, never periods, search results or other owners' keys", async () => {
+  await withProvider(Array.from({ length: 4 }, () => ({ text: baseText })), async requests => {
+    const common = buildResearchPrompts({ ...input, referencePrompt: "\n社内の媒体ルール" }).social;
+    for (const [user, job_key, prompt] of [["owner", "social_recent", common], ["owner", "social_history", common],
+      ["other", "social_recent", common], ["owner", "social_recent", common + "改訂"]]) {
+      const d = database();
+      await socialResearch(d.db, { ...run(), user_id: user }, { job_key, attempts: 2 }, prompt,
+        { costDb: d.db, userId: user, operation: job_key });
+    }
+    assert.equal(requests.length, 4);
+    const [recent, history, other, changed] = requests;
+    assert.deepEqual(recent.input[0], { role: "user", content: common });
+    assert.deepEqual(recent.input[0], history.input[0]);
+    assert.equal(recent.prompt_cache_key, history.prompt_cache_key);
+    assert.notEqual(recent.prompt_cache_key, other.prompt_cache_key);
+    assert.notEqual(recent.prompt_cache_key, changed.prompt_cache_key);
+    assert.match(recent.prompt_cache_key, /^restaurant-v2-[0-9a-f]{64}$/);
+    assert.notEqual(recent.input[1].content, history.input[1].content);
+    assert.equal(recent.tools[0].from_date, history.tools[0].to_date);
+    for (const body of requests) {
+      assert.equal(body.input.length, 2);
+      assert.equal(body.previous_response_id, undefined);
+      assert.equal(body.input[1].content.includes(baseText), false);
+    }
+  });
 });

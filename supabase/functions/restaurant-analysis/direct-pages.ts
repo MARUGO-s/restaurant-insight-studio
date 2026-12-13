@@ -593,12 +593,12 @@ export function directPageReceipts(pages: DirectPage[]): DirectPageReceipt[] {
   return pages.map(({ kind, url, status, method, title, retrievedAt, reason, truncated }) => ({ kind, url, status, method, title, retrievedAt, reason, truncated }));
 }
 
-export function directPageEvidence(pages: DirectPage[]) {
+export function directPageEvidence(pages: DirectPage[], pageIds?: ReadonlyMap<DirectPage, string>) {
   if (!pages.length) return "";
   const receipts = directPageReceipts(pages);
   const evidence = receipts.map((receipt, index) => {
     const { text, courseDetailUrls } = pages[index];
-    return text ? { ...receipt, text, ...(courseDetailUrls?.length ? { courseDetailUrls } : {}) } : receipt;
+    return text ? { ...receipt, pageId: pageIds?.get(pages[index]), text, ...(courseDetailUrls?.length ? { courseDetailUrls } : {}) } : receipt;
   });
   const linkNote = pages.some((page) => page.courseDetailUrls?.length)
     ? "courseDetailUrlsは一覧で確認したリンクです。リンクだけでは詳細本文を確認済みとは扱わないでください。" : "";

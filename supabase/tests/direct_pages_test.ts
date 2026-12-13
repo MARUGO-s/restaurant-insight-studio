@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { buildSynthesisPrompt, executeJob } from "../functions/restaurant-analysis/core.ts";
+import { geminiResearch, buildResearchPrompts, buildSynthesisPrompt, executeJob } from "../functions/restaurant-analysis/core.ts";
 import { directPageEvidence, directPageReceipts, loadDirectPages, verifyTabelogCourseSources } from "../functions/restaurant-analysis/direct-pages.ts";
 import { MAPS_ADDRESS_SELECTOR, MAPS_NAME_SELECTOR } from "../functions/restaurant-analysis/google-maps-profile.ts";
 
@@ -869,5 +869,56 @@ Deno.test("the gourmet worker checkpoints browser evidence before sending its te
       if (value === undefined) Deno.env.delete(name);
       else Deno.env.set(name, value);
     }
+  }
+});
+
+Deno.test("Gemini menu IDs can refer only to retrieved pages in the same request", async () => {
+  const priorKey = Deno.env.get("GEMINI_API_KEY"), priorFetch = globalThis.fetch;
+  Deno.env.set("GEMINI_API_KEY", "test-only");
+  const { db, costReservations } = gourmetDatabase();
+  const retrievedAt = "2026-11-02T09:00:00.000Z";
+  const note = "M1、M2は品数と曜日条件が異なる。詳細の価格を優先する。";
+  const selected = [
+    { kind: "tabelog-store", status: "unavailable", url: storeUrl },
+    { kind: "tabelog-courses", status: "retrieved", url: courseUrl, text: "一覧の条件", retrievedAt, courseDetailUrls: [courseDetailUrl] },
+    { kind: "official", status: "retrieved", url: officialUrl, text: "日時なし" },
+    { kind: "tabelog-course-detail", status: "retrieved", url: courseDetailUrl, text: "コース詳細", retrievedAt },
+  ] as const;
+  const expected = structuredClone(selected);
+  const requests: any[] = [];
+  globalThis.fetch = async (_url, init) => {
+    requests.push(JSON.parse(String(init?.body)));
+    const rows = [["平日", "6,600円", "2名から", "食べログ", "P1"],
+      ["週末", "8,800円", "4名から", "食べログ", requests.length === 1 ? "P2" : "P3"]];
+    return Response.json({ candidates: [{ content: { parts: [{ text: note + "\n<MENU_INVENTORY>" + JSON.stringify(rows) + "</MENU_INVENTORY>" }] }, finishReason: "STOP" }],
+      usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 30 } });
+  };
+  try {
+    const prompt = buildResearchPrompts({ storeName: "例", storeUrl: officialUrl, selectedSites: selectedTabelog }).gourmet;
+    const send = () => geminiResearch(prompt, { costDb: db, userId: "owner", operation: "gourmet_research" },
+      selected.map(page => ({ ...page, courseDetailUrls: "courseDetailUrls" in page ? [...page.courseDetailUrls] : undefined })));
+    const result = await send();
+    assert.equal(requests.length, 1);
+    const body = requests[0];
+    const text = body.contents[0].parts[0].text;
+    assert.deepEqual(body.tools, [{ google_search: {} }]);
+    assert.equal(body.generationConfig.thinkingConfig.thinkingLevel, "medium");
+    assert.equal(body.generationConfig.maxOutputTokens, 32768);
+    assert.match(text, /各々個別検索/);
+    assert.match(text, /商品比較表は末尾の台帳から復元/);
+    assert.deepEqual(text.match(/"pageId":"P\d+"/g), ['"pageId":"P1"', '"pageId":"P2"']);
+    assert.deepEqual(result.menuInventory?.map(item => [item.id, item.source]), [["M1", courseUrl], ["M2", courseDetailUrl]]);
+    assert.equal(result.text, note);
+    assert.deepEqual(result.sources, [courseUrl, courseDetailUrl]);
+    assert.deepEqual(selected, expected);
+    assert.equal(costReservations.length, 1);
+    const invalid = await send();
+    assert.equal(invalid.status, "error");
+    assert.equal(invalid.menuInventory, undefined);
+    assert.deepEqual(invalid.sources, [courseUrl, courseDetailUrl]);
+    assert.deepEqual(requests[0], requests[1]);
+  } finally {
+    globalThis.fetch = priorFetch;
+    if (priorKey === undefined) Deno.env.delete("GEMINI_API_KEY"); else Deno.env.set("GEMINI_API_KEY", priorKey);
   }
 });

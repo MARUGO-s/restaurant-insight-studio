@@ -774,6 +774,11 @@ Deno.test("market research keeps using Terra and its own cost operation", async 
   await withProvider(async (_target, init) => {
     const payload = JSON.parse(String(init?.body));
     assert.equal(payload.model, historicalModel);
+    assert.equal(payload.reasoning.effort, "low");
+    assert.equal(payload.max_output_tokens, 16_000);
+    assert.match(payload.input, /個別出典URL.*反証・留保/);
+    assert.match(payload.input, /再検索は不足・矛盾・反例・更新/);
+    assert.match(payload.input, /実読できた3店を目安に比較する（最大5店）/);
     assert.equal(payload.stream, true);
     assert.deepEqual(payload.tools, [{ type: "web_search" }]);
     assert.deepEqual(payload.include, ["web_search_call.action.sources"]);
