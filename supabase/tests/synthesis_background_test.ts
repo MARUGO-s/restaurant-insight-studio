@@ -550,7 +550,8 @@ Deno.test("output caps continue the same Astra draft through background polls an
       assert.equal(payload.store, true);
       requests.push(`POST ${ids[post]}`);
       if (post > 0) {
-        assert.deepEqual(payload.reasoning, { effort: "low" });
+        assert.deepEqual(payload.reasoning, { effort: "medium" });
+        assert.equal(d.saved.synthesisContinuation.reviewIndexHash, d.saved.reviewIndexHash);
         assert.deepEqual(payload.input.map((item: { role: string }) => item.role), ["user", "assistant", "user"]);
         const transcript = payload.input[1].content;
         assert.equal(typeof transcript === "string" ? transcript : transcript[0].text, fragments.slice(0, post).join(""));
@@ -791,5 +792,125 @@ Deno.test("market research keeps using Terra and its own cost operation", async 
     assert.equal(finish.args.p_error, null);
     assert.deepEqual(finish.args.p_output.sources, [toolSource]);
     assert.equal(finish.args.p_output.provider, "OpenAI · GPT-6.1 Terra");
+  });
+});
+
+Deno.test("compact reviews pin the quote index before POST, survive polling and restore v3 evidence without another purchase", async t => {
+  const marketLine = "駅前の比較店は昼食の提供時間を店頭と公式ページの両方に掲載している";
+  const excerpt = "夕食の最終受付は午後八時と掲載されている";
+  const lunch = { id: "M1", name: "昼のコース", price: "2,000円", conditions: "二名から", site: "公式", source: evidenceUrl };
+  const dinner = { ...lunch, id: "M2", name: "夜のコース", price: "4,000円" };
+  const jobs = structuredClone(research);
+  jobs[0].output.text = marketLine;
+  jobs[1].output.text = "予約案内には、" + excerpt + "。";
+  jobs[1].output.menuInventory = [lunch, dinner];
+  jobs[2].output.text = "昼食に訪れたという一般利用者の投稿を一件確認した";
+  const raw = JSON.stringify({ critique: "提供時間と受付時刻を区別した。", report: {
+    ...withIntegrityReviews(qualityReport(), [market, gourmet, social]),
+    claimReviews: [
+      ["Q1", "supported", "公式の記載と一致", ["SRC1"]],
+      [["gourmet", excerpt], "supported", "予約案内と一致", ["SRC1"]],
+      [["social", jobs[2].output.text], "unverified", "投稿数が限られる", []],
+    ],
+    productReviews: [
+      ["M1", "confirmed", "昼の掲載額と一致", ["SRC1"]],
+      ["M2", "corrected", "夜の料金欄を確認", ["SRC1"], { price: "4,500円" }],
+    ],
+  } });
+
+  for (const tamper of [false, true]) await t.step(tamper ? "changed index hash" : "normal replay", async () => {
+    const d = fakeDatabase([], jobs);
+    const methods: string[] = [];
+    let pinned = "", payload: any;
+    await withProvider(async (_, init) => {
+      methods.push(init?.method ?? "GET");
+      if (init?.method === "POST") {
+        pinned = d.saved.reviewIndexHash;
+        payload = JSON.parse(String(init.body));
+        return providerResponse("queued");
+      }
+      return providerSegment(responseId, "completed", raw);
+    }, async () => {
+      await d.execute(1);
+      assert.match(pinned, /^[0-9a-f]{64}$/);
+      assert.equal(d.saved.reviewIndexHash, pinned);
+      assert.equal(payload.reasoning.effort, "medium");
+      assert.equal(payload.max_output_tokens, 64_000);
+      assert.deepEqual(payload.tools, [{ type: "web_search" }]);
+      assert.deepEqual(payload.include, ["web_search_call.action.sources"]);
+      assert.match(payload.input, /\bQ1\b/);
+      assert.ok(payload.input.includes(marketLine));
+      if (tamper) d.saved.reviewIndexHash = (pinned[0] === "0" ? "1" : "0") + pinned.slice(1);
+      await d.execute(2);
+      const settled = structuredClone(d.costs);
+      await d.execute(3);
+      assert.deepEqual(methods, ["POST", "GET"]);
+      assert.equal(settled.length, 1);
+      assert.deepEqual(d.costs, settled);
+      assert.equal(d.saved.synthesisDraft.text, raw);
+      const finish = d.calls.filter(call => call.name === "restaurant_insight_finish_job").at(-1)!.args;
+      if (tamper) {
+        assert.ok(finish.p_error);
+        assert.equal(finish.p_retryable, false);
+        assert.equal(d.saved.report_row, undefined);
+        assert.equal(d.saved.sourceRecovery.status, "needs_review");
+        return;
+      }
+      assert.equal(finish.p_error, null);
+      const report = JSON.parse(finish.p_output.report_row.report);
+      assert.equal(report.qualityGate.version, 3);
+      assert.deepEqual(report.claimReviews, [
+        { agentId: "market", claim: marketLine, decision: "supported", reason: "公式の記載と一致", sources: [evidenceUrl] },
+        { agentId: "gourmet", claim: excerpt, decision: "supported", reason: "予約案内と一致", sources: [evidenceUrl] },
+        { agentId: "social", claim: jobs[2].output.text, decision: "unverified", reason: "投稿数が限られる", sources: [] },
+      ]);
+      assert.deepEqual(report.productReviews, [
+        { id: "M1", status: "confirmed", reason: "昼の掲載額と一致", sources: [evidenceUrl] },
+        { id: "M2", status: "corrected", reason: "夜の料金欄を確認", sources: [evidenceUrl],
+          corrected: { name: dinner.name, site: dinner.site, price: "4,500円", conditions: dinner.conditions, source: evidenceUrl } },
+      ]);
+      assert.deepEqual(report.originalProductInventory, [lunch, dinner]);
+      assert.equal(report.productInventory[1].price, "4,500円");
+    });
+  });
+});
+
+Deno.test("a capped draft stays in its original review format and a mismatched pin blocks paid continuation", async t => {
+  for (const mode of ["legacy", "missing", "changed"]) await t.step(mode, async () => {
+    const d = fakeDatabase();
+    const report = withIntegrityReviews(qualityReport(), [market, gourmet, social]);
+    const whole = JSON.stringify({ critique: "掲載条件を照合。", report });
+    const pos = whole.indexOf('"agentId"') + 4;
+    let posts = 0;
+    await withProvider(async (_, init) => {
+      assert.equal(init?.method, "POST");
+      posts++;
+      if (posts === 1) return providerSegment(responseId, "incomplete", whole.slice(0, pos), undefined, "max_output_tokens");
+      const body = JSON.parse(String(init?.body));
+      assert.match(body.input.at(-1).content, /旧形式を維持/);
+      assert.equal(body.input[1].content, whole.slice(0, pos));
+      return providerSegment("resp_legacy_second", "completed", whole.slice(pos));
+    }, async () => {
+      await d.execute(1);
+      assert.ok(d.saved.synthesisContinuation.reviewIndexHash);
+      if (mode === "legacy") delete d.saved.synthesisContinuation.reviewIndexHash;
+      if (mode === "changed") {
+        d.saved.synthesisContinuation.reviewIndexHash = "0".repeat(64);
+        d.saved.reviewIndexHash = d.saved.synthesisContinuation.reviewIndexHash;
+      } else delete d.saved.reviewIndexHash;
+      await d.execute(2);
+      const finish = d.calls.filter(c => c.name === "restaurant_insight_finish_job").at(-1)!.args;
+      if (mode === "legacy") {
+        assert.equal(posts, 2);
+        assert.equal(finish.p_error, null);
+        assert.equal(d.saved.synthesisDraft.text, whole);
+        assert.deepEqual(JSON.parse(d.saved.report_row.report).claimReviews, report.claimReviews);
+      } else {
+        assert.equal(posts, 1);
+        assert.equal(d.costs.length, 1);
+        assert.equal(finish.p_retryable, false);
+        assert.equal(d.saved.report_row, undefined);
+      }
+    });
   });
 });
