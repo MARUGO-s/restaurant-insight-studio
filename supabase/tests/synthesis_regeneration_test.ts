@@ -6,7 +6,7 @@ const generation = "11111111-2222-4333-8444-555555555555";
 const oldGeneration = "22222222-2222-4333-8444-555555555555";
 const input = { storeName: "対象店", storeUrl: "https://store.example/", selectedSites: [{ id: "tabelog", name: "食べログ", url: evidenceUrl }] };
 const agents = [
-  { id: "market", provider: "OpenAI", status: "done", text: "市場調査", sources: [evidenceUrl] },
+  { id: "market", provider: "OpenAI", status: "done", text: "市場調査", sources: [evidenceUrl], toolSources: [evidenceUrl] },
   { id: "gourmet", provider: "Google Gemini", status: "done", text: "料理調査", sources: [evidenceUrl], menuInventory: [] },
   { id: "social", provider: "xAI Grok", status: "done", text: "体験調査", sources: [evidenceUrl] },
 ];

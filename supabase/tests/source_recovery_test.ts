@@ -188,15 +188,18 @@ function courseHtml(index: number) {
     <tr><th>品数</th><td>${course.listedCount}</td></tr></table></div></body></html>`;
 }
 const htmlResponse = (html: string) => new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
-function useCourseFetch(fallback?: (index: number) => Response) {
+function useCourseFetch(fallback?: (index: number) => Response, redirects: string[] = []) {
   const fetchBefore: typeof fetch = globalThis.fetch, calls: { url: string; method: string; redirect?: RequestRedirect }[] = [];
   const browserSettings = ["RESTAURANT_BROWSER_ACCOUNT_ID", "RESTAURANT_BROWSER_API_TOKEN"].map(key => [key, Deno.env.get(key)] as const);
   for (const [key] of browserSettings) Deno.env.delete(key);
   globalThis.fetch = async (resource, init) => {
     const url = String(resource);
     calls.push({ url, method: init?.method ?? "GET", redirect: init?.redirect });
+    const redirected = redirects.indexOf(url);
+    if (redirected >= 0) return htmlResponse(courseHtml(redirected));
     const index = courseDetails.indexOf(url);
     if (index < 0) throw new Error("Expected an exact course detail request");
+    if (redirects[index]) return new Response(null, { status: 302, headers: { location: redirects[index] } });
     return fallback ? fallback(index) : htmlResponse(courseHtml(index));
   };
   return { calls, restore() {
@@ -249,6 +252,44 @@ Deno.test("two retrieved Tabelog course details complete the saved v3 report wit
   }
 });
 
+Deno.test("saved Tabelog course redirects are reusable only for the same query-free detail", async () => {
+  const specialists = courseAgents();
+  const { completed } = completedCourseDraft(specialists);
+  const ledger = { ...cost(), request_metadata: { response_status: "completed", provider_response_id: completed.responseId } };
+  const d = database([ledger], specialists);
+  const redirects = [`${courseDetails[0].replace("tabelog.com", "www.tabelog.com")}/`, `${courseDetails[1]}/`];
+  const fetch = useCourseFetch(undefined, redirects);
+  try {
+    d.db.failFinishOnce();
+    await executeJob(d.db, job({ synthesisDraft: completed }), run);
+    assert.deepEqual(fetch.calls.map(c => c.url).sort(), [...courseDetails, ...redirects].sort());
+    assert.equal(d.saved.synthesisComplete, true);
+    assert.equal(d.writes.length, 0);
+  } finally { fetch.restore(); }
+  const pages = d.saved.courseSourceCheck.courseDetailVerification;
+  const index = pages.findIndex((p: any) => p.requestedUrl === courseDetails[0]);
+  assert.equal(pages[index].url, redirects[0]);
+  await noNetwork(async () => {
+    for (const invalid of [undefined, redirects[1], `${redirects[0]}?page=2`, `${redirects[0]}#other`]) {
+      const retry = database([ledger], specialists);
+      const saved = structuredClone(d.saved);
+      if (invalid) saved.courseSourceCheck.courseDetailVerification[index].url = invalid;
+      await executeJob(retry.db, { ...job(saved), attempts: 2 }, run);
+      const finish = retry.rpcCalls.find(c => c.name === "restaurant_insight_finish_job").args;
+      assert.equal(retry.writes.length, 0);
+      if (!invalid) {
+        assert.equal(finish.p_error, null);
+        assert.equal(finish.p_output.synthesisComplete, true);
+        assert.deepEqual(finish.p_output.sourceRecovery.courseDetailVerification, pages);
+      } else {
+        assert.match(finish.p_error, /追跡可能なURL/);
+        assert.equal(finish.p_output.sourceRecovery.status, "needs_review");
+        assert.equal(finish.p_output.report_row, undefined);
+      }
+    }
+  });
+});
+
 Deno.test("a different course or a successful response without course detail cannot authorize a citation", async () => {
   const specialists = courseAgents();
   const { completed } = completedCourseDraft(specialists);
@@ -268,6 +309,8 @@ Deno.test("a different course or a successful response without course detail can
       assert.equal(finish.p_retryable, false);
       assert.match(finish.p_error, /追跡可能なURL/);
       assert.equal(d.saved.sourceRecovery.status, "needs_review");
+      await executeJob(d.db, { ...job(structuredClone(d.saved)), attempts: 3 }, run);
+      assert.deepEqual(fetch.calls.map(call => call.url).sort(), [...courseDetails].sort());
       assert.equal(d.saved.sourceRecovery.additionalGenerations, 0);
       assert.deepEqual(d.saved.synthesisDraft, completed);
       assert.equal(d.saved.report_row, undefined);
@@ -420,6 +463,7 @@ Deno.test("new synthesis journals its completed original before validating and r
     assert.equal(payload.background, true);
     assert.equal(payload.model, "gpt-6.3-astra");
     return Response.json({ id: "resp_new", status: "completed", model: "gpt-6.3-astra", output_text: freshText,
+      output: [{ type: "web_search_call", status: "completed", action: { sources: [{ url: parent }] } }],
       usage: { input_tokens: 10, output_tokens: 20 },
     });
   };

@@ -77,7 +77,7 @@ Deno.test("saved report holds server inventory, excludes unused candidate URLs, 
   globalThis.fetch = async () => new Response(`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", output_text: JSON.stringify({ critique: "反証・採否を確認", report: withIntegrityReviews(report, [{ id: "market", text: "市場" }, { id: "gourmet", text: "取得ノート", menuInventory }, { id: "social", text: "X調査" }]) }), usage: { input_tokens: 1, output_tokens: 1 } } })}\n\n`, { headers: { "Content-Type": "text/event-stream" } });
   const db = { from: () => ({ insert: async () => ({ error: null }), update: () => ({ eq: () => ({ eq: async () => ({ error: null }) }) }) }) };
   try {
-    const result = await synthesize(qualityInput, [{ id: "market", provider: "OpenAI", status: "done", text: "市場", sources: [] }, { id: "gourmet", provider: "Google Gemini", status: "done", text: "取得ノート", sources: [evidenceUrl, "https://x.com/unrelated/status/1"], menuInventory }, { id: "social", provider: "xAI Grok", status: "done", text: "X調査", sources: [] }], { costDb: db, userId: "owner", operation: "fact_check_synthesis" });
+    const result = await synthesize(qualityInput, [{ id: "market", provider: "OpenAI", status: "done", text: "市場", sources: [] }, { id: "gourmet", provider: "Google Gemini", status: "done", text: "取得ノート", sources: [evidenceUrl, "https://x.com/unrelated/status/1"], toolSources: [evidenceUrl], menuInventory }, { id: "social", provider: "xAI Grok", status: "done", text: "X調査", sources: [] }], { costDb: db, userId: "owner", operation: "fact_check_synthesis" });
     assert.ok(result);
     const saved = JSON.parse(result.report_row.report);
     assert.deepEqual(saved.originalProductInventory, menuInventory);

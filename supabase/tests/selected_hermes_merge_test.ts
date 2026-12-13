@@ -109,7 +109,11 @@ const html = `<html><head><style>PRIVATE_STYLE</style></head><body><h1>日次で
 <section><p>${
   "観測".repeat(10000)
 }</p></section><section><h2>最終章の観測</h2><li id="s1"><a href="${verifiedSource}">食べログ 根拠</a></li><a href="https://example.com/private?token=PRIVATE_QUERY">非公開リンク</a></section></body></html>`;
-async function worker(issues: any[], rows = [app], ids = [appId], hs = [hid], destination = {}, resume?: "poll" | "saved") {
+async function worker(issues: any[], rows = [app], ids = [appId], hs = [hid], destination = {}, resume?: "poll" | "saved", inject: boolean | "inventory" | ((report: any) => void) = false) {
+  const report = JSON.parse(JSON.stringify(qualityReport()).replaceAll("https://example.test/listing", rows[0]?.report_sources[0] ?? verifiedSource));
+  if (typeof inject === "function") inject(report);
+  else if (inject === "inventory") report.productInventory = [{ source: "https://example.test/invented" }];
+  else if (inject) report.detailSections[0].body += " https://example.test/generated";
   const prior = { id: "cost_old", user_id: owner, run_id: "fixture-run", job_id: "fixture-job", operation: "report_merge",
     attempt_number: 1, provider: "OpenAI", model: "gpt-6.2-astra", request_status: resume === "saved" ? "succeeded" : "unknown",
     "request_metadata->>synthesis_background": "true", request_metadata: { synthesis_background: true, provider_response_id: "resp_fixture",
@@ -135,7 +139,7 @@ async function worker(issues: any[], rows = [app], ids = [appId], hs = [hid], de
         type: "message",
         content: [{
           type: "output_text",
-          text: JSON.stringify({ critique: "架空の突合せ", report: qualityReport() }),
+          text: JSON.stringify({ critique: "架空の突合せ", report }),
         }],
       }],
     });
@@ -146,7 +150,7 @@ async function worker(issues: any[], rows = [app], ids = [appId], hs = [hid], de
       id: "fixture-job",
       job_key: hs.length ? "merge_selected_hermes_v1" : "merge_reports",
       output: resume === "saved" ? { synthesisDraft: { version: 1, responseStatus: "completed", costId: prior.id,
-        responseId: "resp_fixture", text: JSON.stringify({ critique: "架空の突合せ", report: qualityReport() }), toolSources: [] } } : {},
+        responseId: "resp_fixture", text: JSON.stringify({ critique: "架空の突合せ", report }), toolSources: [] } } : {},
       attempts: 1,
       lease_token: "fixture-lease",
     }, {
@@ -199,6 +203,60 @@ Deno.test("resuming a 6.2 merge never relabels its report or buys another respon
     assert.equal(report.merge.model, "gpt-6.2-astra");
     assert.equal(report.qualityGate.model, "gpt-6.2-astra");
     assert.ok(row.agents[0].text.startsWith("gpt-6.2-astra "));
+  }
+});
+Deno.test("a merge cannot turn a generated link into its own evidence", async () => {
+  const { finish, posts } = await worker([{ ...issue, report_html: html }], [app], [appId], [hid], {}, undefined, true);
+  assert.equal(posts.length, 1);
+  assert.equal(finish?.p_retryable, false);
+  assert.match(finish?.p_error, /出典/);
+  assert.equal(finish?.p_output.report_row, undefined);
+});
+
+Deno.test("merge checks generated product URLs even though synthesis owns the inventory", async () => {
+  const { finish } = await worker([{ ...issue, report_html: html }], [app], [appId], [hid], {}, undefined, "inventory");
+  assert.match(finish?.p_error ?? "", /出典/);
+  assert.equal(finish?.p_output.report_row, undefined);
+});
+Deno.test("merge preserves unverified and pre-correction records without treating them as citations", async () => {
+  const originalProductInventory = [
+    { id: "M1", source: "https://example.test/unverified" },
+    { id: "M2", source: "https://example.test/before-correction" },
+  ];
+  const productInventory = [
+    { ...originalProductInventory[0], reviewStatus: "unverified" },
+    { id: "M2", source: app.store_url, reviewStatus: "corrected" },
+  ];
+  const saved = { ...app, report: JSON.stringify({ productInventory, originalProductInventory }) };
+  const merge = (inject?: (report: any) => void) =>
+    worker([{ ...issue, report_html: html }], [saved], [appId], [hid], {}, "saved", inject);
+  for (const inject of [undefined, (report: any) => { report.productInventory = [{ id: "fake", source: app.store_url }]; }]) {
+    const { finish } = await merge(inject);
+    assert.equal(finish?.p_error, null);
+    const row = finish.p_output.report_row, report = JSON.parse(row.report);
+    assert.deepEqual(report.productInventory, productInventory);
+    assert.deepEqual(report.originalProductInventory, originalProductInventory);
+    assert.deepEqual(row.report_sources, [app.store_url, verifiedSource]);
+  }
+  for (const field of ["productInventory", "originalProductInventory"]) {
+    const { finish } = await merge(report => { report[field] = originalProductInventory; });
+    assert.match(finish?.p_error ?? "", /出典/);
+    assert.equal(finish?.p_output.report_row, undefined);
+  }
+});
+Deno.test("merge validates whole structured sources and source values rather than extracting prose URLs", async () => {
+  const url = "https://example.test/listing";
+  const saved = { ...app, report_sources: [url] };
+  for (const malformed of [`${url} extra`, `参照 ${url}`, `${url}\``]) {
+    for (const inject of [
+      (r: any) => { r.keyFindings[0].sources = [url, malformed]; },
+      (r: any) => { r.productInventory = [{ source: malformed }]; },
+      (r: any) => { r.detailSections.push({ id: "reconciliation", title: "突合", body: "確認", sources: [malformed] }); },
+    ]) {
+      const { finish } = await worker([{ ...issue, report_html: html }], [saved], [appId], [hid], {}, "saved", inject);
+      assert.match(finish?.p_error ?? "", /出典/, malformed);
+      assert.equal(finish?.p_output.report_row, undefined);
+    }
   }
 });
 Deno.test("ordinary saved-report merge uses Astra 6.3 and records its price snapshot", async () => {

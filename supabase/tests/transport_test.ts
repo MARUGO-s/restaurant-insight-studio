@@ -114,10 +114,35 @@ Deno.test("stream checkpoints retain tool provenance separately from URLs writte
   try {
     const result = await requestJson("https://api.openai.com/v1/responses", "test-only", { model: "gpt-6.1-terra", stream: true }, false,
       { costDb: db, userId: "test", operation: "fact_check_synthesis", checkpoint: async value => { checkpoints.push(value); } });
-    assert.ok(checkpoints.at(-1).sources.includes(modelWritten));
+    assert.ok(checkpoints.at(-1).text.includes(modelWritten));
+    assert.deepEqual(checkpoints.at(-1).sources, [observed]);
     assert.deepEqual(checkpoints.at(-1).toolSources, [observed]);
     assert.deepEqual(result.toolSources, [observed]);
   } finally { globalThis.fetch = oldFetch; }
+});
+
+Deno.test("only returned search results and citations enter the evidence ledger, never attempted, unrelated or failed URLs", async () => {
+  const original = globalThis.fetch;
+  const db = { from: () => ({ insert: async () => ({ error: null }), update: () => ({ eq: () => ({ eq: async () => ({ error: null }) }) }) }) };
+  const ok = "https://example.test/observed", fake = "https://example.test/invented";
+  try {
+    const first = { type: "web_search_call", status: "completed", action: { type: "search", sources: [{ url: ok }] } };
+    const output = [first, { type: "web_search_call", status: "failed", action: { url: fake, sources: [{ url: fake }] } },
+      { type: "message", content: [{ type: "output_text", text: fake, annotations: [{ type: "url_citation", url: ok + "-note" }] }] }];
+    const meter = { costDb: db, userId: "test", operation: "market_research" };
+    globalThis.fetch = async () => stream([frame({ type: "response.output_item.done", item: first }),
+      frame({ type: "response.completed", response: { status: "completed", output_text: fake, metadata: { url: fake }, citations: [fake], output, usage: { input_tokens: 5, output_tokens: 1 } } })]);
+    const result = await requestJson("https://api.openai.com/v1/responses", "fixture", { model: "gpt-6.1-terra", stream: true }, false, meter);
+    assert.deepEqual(result.sources.toSorted(), [ok, ok + "-note"].sort());
+    assert.deepEqual(result.toolSources.toSorted(), [ok, ok + "-note"].sort());
+    globalThis.fetch = async () => Response.json({ candidates: [{ content: { parts: [{ text: fake }] }, finishReason: "STOP",
+      groundingMetadata: { webSearchQueries: [fake], groundingChunks: [{ web: { uri: ok } }] } }], usageMetadata: {} });
+    const gemini = await requestJson("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent", "fixture", {}, true, meter);
+    assert.deepEqual(gemini.toolSources, [ok]);
+    globalThis.fetch = async () => Response.json({ output_text: fake, citations: [ok], metadata: { url: fake }, usage: { input_tokens: 1, output_tokens: 1 } });
+    const x = await requestJson("https://api.x.ai/v1/responses", "fixture", { model: "grok-4.7" }, false, meter);
+    assert.deepEqual(x.toolSources, [ok]);
+  } finally { globalThis.fetch = original; }
 });
 
 Deno.test("disconnect retrieves the same X response and meters it without a second generation", async () => {

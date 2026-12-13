@@ -93,7 +93,7 @@ Deno.test("synthesis request and saved report use user's focus even if model rew
     return new Response(`data: ${JSON.stringify(response)}\n\n`, { headers: { "Content-Type": "text/event-stream" } });
   };
   try {
-    const output = await synthesize({ ...input, researchFocus: focus }, [{ id: "market", provider: "OpenAI", status: "done", text: "市場", sources: [] }, { id: "gourmet", provider: "Google Gemini", status: "done", text: "調査メモ", sources: [evidenceUrl] }, { id: "social", provider: "xAI Grok", status: "done", text: "X調査", sources: [] }], { costDb: costDb(), userId: "owner", operation: "fact_check_synthesis" });
+    const output = await synthesize({ ...input, researchFocus: focus }, [{ id: "market", provider: "OpenAI", status: "done", text: "市場", sources: [] }, { id: "gourmet", provider: "Google Gemini", status: "done", text: "調査メモ", sources: [evidenceUrl], toolSources: [evidenceUrl] }, { id: "social", provider: "xAI Grok", status: "done", text: "X調査", sources: [] }], { costDb: costDb(), userId: "owner", operation: "fact_check_synthesis" });
     assert.ok(payload.input.includes(JSON.stringify(focus)));
     assert.ok(output);
     assert.equal(JSON.parse(output.report_row.report).researchFocus, focus);
@@ -105,16 +105,21 @@ Deno.test("follow-up answers retain the saved pre-research focus", async () => {
   const oldFetch = globalThis.fetch, oldKey = Deno.env.get("OPENAI_API_KEY");
   Deno.env.set("OPENAI_API_KEY", "test-only");
   let payload: any;
-  const row = { id: "report", store_name: input.storeName, selected_sites: input.selectedSites, report: JSON.stringify(reportWithResearchFocus(generatedReport, focus)), agents: [] };
+  const fake = "https://example.test/guessed";
+  const row = { id: "report", user_id: "owner", report_sources: [evidenceUrl], store_name: input.storeName, selected_sites: input.selectedSites, report: JSON.stringify(reportWithResearchFocus(generatedReport, focus)), agents: [{ id: "social", text: fake, sources: [fake] }] };
   const db = { from: (table: string) => table === "restaurant_insight_reports"
-    ? { select: () => ({ eq: () => ({ eq: () => ({ single: async () => ({ data: row, error: null }) }) }) }) }
+    ? { select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: row, error: null }) }) }) }
     : { select: () => ({ eq: () => ({ eq: () => ({ order: () => ({ limit: async () => ({ data: [], error: null }) }) }) }) }), insert: (data: any) => ({ select: () => ({ single: async () => ({ data: { ...data, created_at: "now" }, error: null }) }) }) } };
   globalThis.fetch = async (_url, options) => {
     payload = JSON.parse(String(options?.body));
-    return Response.json({ output_text: "保存済みの重点事項に沿った回答", usage: { input_tokens: 1, output_tokens: 1 } });
+    return Response.json({ output_text: `保存済みの重点事項に沿った回答 ${fake} ${evidenceUrl}`, usage: { input_tokens: 1, output_tokens: 1 } });
   };
   try {
-    await answerQuestion(db, "owner", { reportId: "report", question: "まず何をすべき？" }, costDb());
+    const answer = await answerQuestion(db, "owner", { reportId: "report", question: "まず何をすべき？" }, costDb());
+    assert.ok(!payload.input.includes(fake));
+    assert.ok(!answer.answer.includes(fake) && answer.answer.includes(evidenceUrl));
+    assert.deepEqual(answer.sources, [evidenceUrl]);
+    assert.deepEqual(payload.include, ["web_search_call.action.sources"]);
     assert.equal(payload.model, "gpt-6.1-terra");
     assert.ok(payload.input.includes(JSON.stringify(focus)));
     assert.ok(payload.input.includes("まず何をすべき？"));

@@ -35,23 +35,33 @@ function ProductText({ text }: { text: string }) {
   return showProductNames(text, useContext(ProductNames));
 }
 
-export function LinkedText({ text }: { text: string }) {
+// Keep masking and both bare/Markdown links on the same URL boundaries.
+const proseUrl = /https?:\/\/[^\s<>"`\\\[\]（）)。、。「」『』【】〈〉《》［］｛｝／]+/gi;
+const inlinePattern = new RegExp(String.raw`\[([^\]]+)\]\((${proseUrl.source})\)|(${proseUrl.source})|\*\*([^*]+)\*\*`, "gi");
+const RecordedInlineUrls = createContext<ReadonlySet<string> | null>(null);
+function InlineSource({ href, label, fallback }: { href: string; label?: string; fallback: string }) {
+  const url = validUrl(href);
+  return url ? <a className="inline-source" href={href} title={href} target="_blank" rel="noreferrer">{label || url.hostname.replace(/^www\./, "")} ↗</a> : fallback;
+}
+export function LinkedText({ text, noLinks = false }: { text: string; noLinks?: boolean }) {
   const names = useContext(ProductNames);
+  const recorded = useContext(RecordedInlineUrls);
   // Empty citations from failed fetches have no link or evidence to display.
   text = text.replace(/\(\s*\[\s*\]\(\s*\)\s*\)|\[\s*\]\(\s*\)/g, "");
-  // Keep Japanese separators and the explanation after a citation outside the link.
-  // These boundaries match the server-side sourceUrls extraction.
-  const pattern = /\[([^\]]+)\]\((https?:\/\/[^\s<>"\\\[\]（）)。、。「」『』／]+)\)|(https?:\/\/[^\s<>"\\\[\]（）)。、。「」『』／]+)|\*\*([^*]+)\*\*/g;
   const nodes: ReactNode[] = [];
-  let cursor = 0, match: RegExpExecArray | null;
-  while ((match = pattern.exec(text))) {
+  let cursor = 0;
+  for (const match of text.matchAll(inlinePattern)) {
     if (match.index > cursor) nodes.push(showProductNames(text.slice(cursor, match.index), names));
     if (match[4]) nodes.push(<strong key={match.index}>{showProductNames(match[4], names)}</strong>);
+    else if (noLinks) nodes.push(match[0]);
     else {
       const raw = match[2] ?? match[3];
-      const href = raw.replace(/[.,;!?。、]+$/, "");
-      const url = validUrl(href);
-      nodes.push(url ? <a className="inline-source" href={href} title={href} target="_blank" rel="noreferrer" key={match.index}>{match[1] ? showProductNames(match[1], names) : url.hostname.replace(/^www\./, "")} ↗</a> : match[0]);
+      // Formatting can join or split tokens after masking. Check the actual destination
+      // here too, without stripping punctuation from a recorded path or query.
+      const href = recorded ? raw : raw.replace(/[.,;!?。、]+$/, "");
+      const label = match[1] && showProductNames(match[1], names);
+      if (recorded && !recorded.has(href)) nodes.push(`${label || ""}〔出典未確認〕`);
+      else nodes.push(<InlineSource key={match.index} href={href} label={label} fallback={match[0]}/>);
       if (href.length < raw.length) nodes.push(raw.slice(href.length));
     }
     cursor = match.index + match[0].length;
@@ -73,11 +83,16 @@ export function SourceLinks({ sources }: { sources: string[] }) {
   return <div className="source-list">{unique.map((url,index) => { const label = sourceLabel(url); return <a key={url} href={url} title={url} aria-label={`出典 ${index + 1}：${url}`} target="_blank" rel="noreferrer"><span>{index + 1}. {label.domain} ↗</span><small>{label.path}</small></a>; })}</div>;
 }
 
-function DataTable({ columns, rows, caption }: { columns: string[]; rows: string[][]; caption?: string }) {
+function DataTable({ columns, rows, caption, sourceColumn }: { columns: string[]; rows: string[][]; caption?: string; sourceColumn?: number }) {
   const names = useContext(ProductNames);
   const header = columns.map((column) => showProductNames(column, names));
   const label = caption && showProductNames(caption, names);
-  return <div className="report-table-wrap" tabIndex={0} role="region" aria-label={label || "比較表"}><table className="report-table">{label && <caption>{label}</caption>}<thead><tr>{header.map((column,index) => <th scope="col" key={index}>{column}</th>)}</tr></thead><tbody>{rows.map((row,index) => <tr key={index}>{header.map((column,col) => <td data-label={column} key={col}><LinkedText text={row[col] || "記載なし"}/></td>)}</tr>)}</tbody></table></div>;
+  // Product metadata is not a citation. Only the complete structured source cell can link.
+  const cell = (text: string, col: number) => {
+    if (sourceColumn === col) return /^https?:\/\/[^\s<>"`\\]+$/i.test(text) ? <InlineSource href={text} fallback={text}/> : text;
+    return <LinkedText text={text} noLinks={sourceColumn !== undefined}/>;
+  };
+  return <div className="report-table-wrap" tabIndex={0} role="region" aria-label={label || "比較表"}><table className="report-table">{label && <caption>{label}</caption>}<thead><tr>{header.map((column,index) => <th scope="col" key={index}>{column}</th>)}</tr></thead><tbody>{rows.map((row,index) => <tr key={index}>{header.map((column,col) => <td data-label={column} key={col}>{cell(row[col] || "記載なし", col)}</td>)}</tr>)}</tbody></table></div>;
 }
 
 const tableCells = (line: string) => line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map((cell) => cell.trim().replace(/\\\|/g, "|"));
@@ -261,15 +276,27 @@ const scopeGroups = [
   { scope: "verification", findingTitle: "店舗への確認事項", actionTitle: "店舗への確認事項・手順", note: "店舗の現行運用など、判断前に確認する事項です。確定した改善課題ではありません。" },
   { scope: "unclassified", findingTitle: "未分類の確認事項", actionTitle: "未分類の確認事項・手順", note: "区分を判定できないため、店舗の優先施策には含めていません。" },
 ];
-export function SpecialistResearch({ text, agentId, reportText, error }: { text: string; agentId: string; reportText: string; error?: string }) {
+export function recordedLinks(agent: { id: string; sources: string[]; toolSources?: string[]; directPages?: { url: string; status: string; retrievedAt?: string }[] }) {
+  if (agent.id === "merge") return strings(agent.sources);
+  const pages = agent.directPages?.filter(p => p.status === "retrieved" && p.retrievedAt).map(p => p.url) ?? [];
+  return [...new Set([...strings(agent.toolSources), ...pages])];
+}
+export function SpecialistResearch({ text, sources = [], agentId, reportText, error }: { text: string; sources?: string[]; agentId: string; reportText: string; error?: string }) {
+  const recorded = new Set(sources);
+  const visibleText = text.replace(proseUrl,
+    url => recorded.has(url) ? url : "〔出典未確認〕");
   const reviews = parseReport(reportText)?.claimReviews?.filter((review) => review.agentId === agentId) || [];
   const decisions: Record<string, string> = { supported: "統合時に採用", conditional: "条件付きで採用", unverified: "未確認", rejected: "採用せず" };
   return <>
     <h3>専門AIの原調査（未検証の主張を含む）</h3>
     <p className="report-reading-note"><b>API応答取得≠全主張検証</b>。以下の原文には、誤りや未検証の主張が含まれる可能性があります。</p>
-    {reviews.length ? <section className="report-coverage"><h4>統合時の主張別の採否</h4><p className="report-reading-note">「統合時に採用」は統合担当の判断であり、原資料との意味の一致を保証するものではありません。記録のない主張の採否は推測しません。</p><div className="coverage-list">{reviews.map((review,index) => <article className="coverage-item" key={index}><header><h4><LinkedText text={review.claim}/></h4><span>{decisions[review.decision] || "未確認（採否区分不明）"}</span></header><RichBody text={review.reason || "採否の理由は記録されていません。"}/><SourceLinks sources={review.sources}/></article>)}</div></section> : <p className="report-reading-note">この担当の主張別の採否記録はありません。原文は検証済みとは扱わず、統合での採用・棄却も推測しません。</p>}
+    {reviews.length ? <section className="report-coverage"><h4>統合時の主張別の採否</h4><p className="report-reading-note">「統合時に採用」は統合担当の判断であり、原資料との意味の一致を保証するものではありません。記録のない主張の採否は推測しません。</p><div className="coverage-list">{reviews.map((review,index) =>
+      <RecordedInlineUrls.Provider key={index} value={new Set([...sources, ...review.sources])}>
+        <article className="coverage-item"><header><h4><LinkedText text={review.claim}/></h4><span>{decisions[review.decision] || "未確認（採否区分不明）"}</span></header><RichBody text={review.reason || "採否の理由は記録されていません。"}/><SourceLinks sources={review.sources}/></article>
+      </RecordedInlineUrls.Provider>
+    )}</div></section> : <p className="report-reading-note">この担当の主張別の採否記録はありません。原文は検証済みとは扱わず、統合での採用・棄却も推測しません。</p>}
     {error && <p className="agent-error">{error}</p>}
-    <section><h4>原調査の全文（未検証の主張を含む）</h4><TextPanel text={text}/></section>
+    <section><h4>原調査の全文（未検証の主張を含む）</h4>{visibleText !== text && <p className="muted">取得記録のないリンクは「出典未確認」と表示しています。</p>}<RecordedInlineUrls.Provider value={recorded}><TextPanel text={visibleText}/></RecordedInlineUrls.Provider></section>
   </>;
 }
 const confidenceLabels: Record<string, string> = { confirmed: "公開情報で確認", inferred: "改善仮説", unverified: "要確認" };
@@ -292,16 +319,16 @@ function ResearchCoverage({ coverage }: { coverage: Coverage[] }) {
   return <section id="report-coverage" className="report-coverage"><div className="report-section-heading"><h3>何を確認できたか</h3></div><p className="report-reading-note">取得状況は情報を読めた範囲を表します。掲載内容の正しさや、実際の店舗運用を保証するものではありません。</p><div className="coverage-list">{coverage.map((item,index) => <article key={`${item.targetId}-${index}`} className={`coverage-item coverage-${item.status}`}><header><h4>{item.site}</h4><span>{labels[item.status || ""] || "確認範囲は本文参照"}</span></header>{item.scope && <RichBody text={item.scope}/ >}{item.limitation && <p className="coverage-limitation"><b>判断の制約</b><LinkedText text={item.limitation}/></p>}{!!item.sources?.length && <SourceLinks sources={item.sources}/>}</article>)}</div></section>;
 }
 function ProductInventory({ products }: { products: Product[] }) {
-  return <div className="product-inventory"><h4>専門調査の商品記録（未照合を含む）</h4><p className="report-reading-note">専門調査が記録した内容を省略せず保持しています。現行価格・提供可否を保証するものではありません。税込区分や予約条件は、本文の照合結果と店舗の現行運用を確認してください。</p><DataTable columns={["商品・コース", "記録価格", "記録された条件", "記録元", "出典"]} rows={products.map((product) => [[product.id, product.name].filter(Boolean).join(" · "), product.price || "未確認", product.conditions || "未確認", product.site, product.source])} caption="専門調査に残されたコース・商品の記録"/></div>;
+  return <div className="product-inventory"><h4>専門調査の商品記録（未照合を含む）</h4><p className="report-reading-note">専門調査が記録した内容を省略せず保持しています。現行価格・提供可否を保証するものではありません。税込区分や予約条件は、本文の照合結果と店舗の現行運用を確認してください。</p><DataTable sourceColumn={4} columns={["商品・コース", "記録価格", "記録された条件", "記録元", "出典"]} rows={products.map((product) => [[product.id, product.name].filter(Boolean).join(" · "), product.price || "未確認", product.conditions || "未確認", product.site, product.source])} caption="専門調査に残されたコース・商品の記録"/></div>;
 }
 function ReviewedInventory({ products, originals }: { products: Product[]; originals?: Product[] }) {
   const adopted = products.filter((product) => product.reviewStatus === "confirmed" || product.reviewStatus === "corrected");
   const unresolved = products.filter((product) => product.reviewStatus !== "confirmed" && product.reviewStatus !== "corrected");
   const labels: Record<string, string> = { confirmed: "照合済み", corrected: "訂正して採用", unverified: "未確認", rejected: "採用せず" };
   // Keep the existing five-column layout; the wide conditions cell also carries the decision and reason.
-  const rows = (items: Product[]) => items.map((product) => [[product.id, product.name].filter(Boolean).join(" · "), product.price || "未確認", [product.conditions || "未確認", `採否：${labels[product.reviewStatus || ""] || "未確認（照合状態不明）"}`, `照合・訂正の理由：${product.reviewReason || "照合理由の記録なし。現行情報を確認してください。"}`].join("\n"), product.site, product.source]);
+  const rows = (items: Product[]) => items.map((product) => [[product.id, product.name].filter(Boolean).join(" · "), product.price || "未確認", [product.conditions || "未確認", `採否：${labels[product.reviewStatus || ""] || "未確認（照合状態不明）"}`, `照合・訂正の理由：${product.reviewReason || "照合理由の記録なし。現行情報を確認してください。"}`].join("\n"), product.site, ["confirmed", "corrected"].includes(product.reviewStatus ?? "") ? product.source : "出典未確認"]);
   const columns = ["商品・コース", "記載価格", "提供条件・照合結果", "照合後の媒体", "出典"];
-  return <div className="product-inventory"><h4>照合後の商品情報</h4><p className="report-reading-note">統合時の照合結果です。現行価格・提供可否を保証するものではありません。未確認・採用しなかった情報と原記録は、採用した情報と分けて表示します。</p>{adopted.length ? <DataTable columns={columns} rows={rows(adopted)} caption="照合後の商品情報"/> : <p className="muted">照合して採用できた商品情報はありません。</p>}{!!unresolved.length && <section><h4>未確認・採用しなかった商品情報</h4><DataTable columns={columns} rows={rows(unresolved)} caption="未確認・採用しなかった商品情報"/></section>}{originals !== undefined && <details className="sources-block"><summary>専門調査の商品原記録（未検証・訂正前）</summary><p className="report-reading-note">訂正前の媒体名や採用しなかった情報を含む原記録です。照合後の商品情報ではありません。</p>{originals.length ? <ProductInventory products={originals}/> : <p className="muted">商品原記録はありません。</p>}</details>}</div>;
+  return <div className="product-inventory"><h4>照合後の商品情報</h4><p className="report-reading-note">統合時の照合結果です。現行価格・提供可否を保証するものではありません。未確認・採用しなかった情報と原記録は、採用した情報と分けて表示します。</p>{adopted.length ? <DataTable sourceColumn={4} columns={columns} rows={rows(adopted)} caption="照合後の商品情報"/> : <p className="muted">照合して採用できた商品情報はありません。</p>}{!!unresolved.length && <section><h4>未確認・採用しなかった商品情報</h4><DataTable sourceColumn={4} columns={columns} rows={rows(unresolved)} caption="未確認・採用しなかった商品情報"/></section>}{originals !== undefined && <details className="sources-block"><summary>専門調査の商品原記録（未検証・訂正前）</summary><p className="report-reading-note">訂正前の媒体名や採用しなかった情報を含む原記録です。照合後の商品情報ではありません。</p>{originals.length ? <ProductInventory products={originals.map(p => adopted.some(a => a.source === p.source) ? p : { ...p, source: "出典未確認" })}/> : <p className="muted">商品原記録はありません。</p>}</details>}</div>;
 }
 function accountLine(account: { sourceLabel?: string; reportId?: string; claim: string }) {
   return [account.sourceLabel || account.reportId, account.claim].filter(Boolean).join(": ");

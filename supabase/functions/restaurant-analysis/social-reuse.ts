@@ -10,7 +10,7 @@ export type ReuseInfo = {
   fromDate?: string; toDate: string; baseReportId?: string; baseRunId?: string; baselineAt?: string;
   retainedSources: number; addedSources: number; audit?: DeltaAudit; fallbackReason?: string;
 };
-export type SavedSocial = { status: string; text: string; sources: string[]; reuse?: ReuseInfo };
+export type SavedSocial = { toolSources?: string[]; status: string; text: string; sources: string[]; reuse?: ReuseInfo };
 export type Baseline = { reportId: string; runId: string; userId: string; input: ResearchInput; startedAt: string; deletedAt?: string | null; runDeletedAt?: string | null; runStatus: string; output: SavedSocial; identityNotes?: string };
 export type ResearchPlan = { mode: "full" | "incremental"; reason: string; updatedAt: string; fullResearchAt: string; fromDate?: string; toDate: string; baseline?: Baseline };
 export type DeltaAudit = { identityMatch: boolean; baselineAdequate: boolean; counterevidenceReviewed: boolean; needsFullResearch: boolean; coverage: Record<string, "retained" | "updated" | "unavailable">; searchTerms: string[]; gaps: string[] };
@@ -45,7 +45,7 @@ export function planSocialResearch(input: ResearchInput, userId: string, scope: 
   if (researchKey(baseline.input) !== researchKey(input)) return reject("conditions_changed");
   const output = baseline.output;
   if (output?.status !== "done" || typeof output.text !== "string" || output.text.length < 1000 || !Array.isArray(output.sources)
-    || !output.sources.some(url => evidenceKey(url).startsWith("x:"))) return reject("insufficient_baseline");
+    || !Array.isArray(output.toolSources) || !output.toolSources.some(url => output.sources.includes(url) && evidenceKey(url).startsWith("x:"))) return reject("insufficient_baseline");
   if (output.text.length > 22000) return reject("baseline_requires_consolidation");
   const fullAt = output.reuse?.fullResearchAt ?? baseline.startedAt;
   const lastAt = output.reuse?.updatedAt ?? baseline.startedAt;
@@ -69,7 +69,7 @@ export function parseDelta(text: string): { text: string; audit: DeltaAudit } | 
   } catch { return null; }
 }
 export function reuseInfo(plan: ResearchPlan, sources: string[], audit?: DeltaAudit, fallbackReason?: string): ReuseInfo {
-  const retained = plan.baseline?.output.sources ?? [];
+  const retained = plan.baseline?.output.toolSources ?? [];
   const known = new Set(retained.map(evidenceKey));
   return { version: SOCIAL_REUSE_VERSION, mode: plan.mode, reason: plan.reason, updatedAt: plan.updatedAt, fullResearchAt: plan.fullResearchAt,
     fromDate: plan.fromDate, toDate: plan.toDate, ...(plan.baseline ? { baseReportId: plan.baseline.reportId, baseRunId: plan.baseline.runId,
@@ -84,7 +84,7 @@ export function mergeDelta(plan: ResearchPlan, delta: { text: string; sources: s
   if (!plan.baseline || plan.mode !== "incremental") throw new Error("差分調査の基準がありません");
   const base = plan.baseline.output;
   return { text: `${base.text}\n\n## 差分調査（${plan.updatedAt}）\n前回の調査記録は上記に保持。過去の観測を今回取得した事実とは扱わない。追加・修正・反証は以下を優先する。\n${delta.text}`,
-    sources: unionSources(base.sources, delta.sources), reuse: reuseInfo(plan, delta.sources, audit) };
+    sources: unionSources(base.toolSources ?? [], delta.sources), reuse: reuseInfo(plan, delta.sources, audit) };
 }
 export function deltaInstructions(plan: ResearchPlan, scope: SocialScope): string {
   if (!plan.baseline) return "";

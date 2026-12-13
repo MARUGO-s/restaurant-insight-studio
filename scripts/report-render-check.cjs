@@ -87,7 +87,7 @@ const inventoryRows=hasReviewedInventory
 const displayedProducts=(report.productInventory||[]).filter(p=>!hasReviewedInventory||['confirmed','corrected'].includes(p.reviewStatus));
 assert.equal((inventoryRows.match(/<tr>/g)||[]).length,displayedProducts.length,'Every adopted product must render in the correct inventory table');
 for(const product of displayedProducts) {
-  assert(inventoryRows.includes(render(LinkedText,{text:product.name})),product.id);
+  assert(inventoryRows.includes(render(LinkedText,{text:product.name,noLinks:true})),product.id);
 }
 // Prioritize the overview without changing original detail IDs or equal-priority order.
 const mixedPriorityReport={...fixture,actionPlan:['P2','P1','P0','P1','P0'].map((priority,i)=>({priority,action:`優先順位テスト${i}`}))};
@@ -224,6 +224,49 @@ claimReviews.push({agentId:'market',claim:'別担当だけの主張',decision:'r
 const reviewedClaims={...scoped,claimReviews};
 const syntheticAgent={id:'gourmet',provider:'Synthetic provider',status:'done',text:'原文を省略せず残す。\n\n原文の後半も残す。',sources:['https://example.com/raw']};
 const renderAgents=report=>render(agentModule.exports.AgentsTab,{selected:{report:JSON.stringify(report),agents:[syntheticAgent]}});
+const suspect='https://bad.example/guessed', legit='https://example.com/returned';
+const strictAgent=render(agentModule.exports.AgentsTab,{selected:{report:JSON.stringify(reviewedClaims),agents:[{...syntheticAgent,text:`調査 ${suspect} と ${legit}。`,sources:[suspect,legit],toolSources:[legit]}]}});
+assert(!strictAgent.includes(suspect)&&strictAgent.includes('出典未確認')&&strictAgent.includes(`href="${legit}"`),'generated note links are not published as sources');
+// Check the actual inline destinations separately from the agent's source list.
+const hrefs=html=>[...html.matchAll(/<a\b[^>]*\shref="([^"]*)"/g)].map(match=>match[1]);
+const exactUrl='https://example.test/path?value=a!';
+const boundaryAgent={...syntheticAgent,toolSources:[exactUrl,legit],text:[
+  `調査 ${exactUrl}。 [掲載ページ](${exactUrl})`,
+  `・\`${legit}\` と ${legit}【補足】`,
+  '|項目|内容|','|---|---|',`|参照|${legit}〈注〉|`,
+  // Removing an empty citation after masking must not create a new destination.
+  `\n${legit}[]()/other と ${suspect}。`,
+].join('\n')};
+const boundaryHtml=render(agentModule.exports.AgentsTab,{selected:{report:JSON.stringify(fixture),agents:[boundaryAgent]}});
+const originalProse=boundaryHtml.match(/<div class="report-prose">([\s\S]*?)<\/section>/)?.[1] || '';
+assert.deepEqual(hrefs(originalProse),[exactUrl,exactUrl,legit,legit,legit],'only complete recorded URLs in paragraphs, lists and tables');
+assert(originalProse.includes(`title="${exactUrl}"`) && originalProse.includes('>掲載ページ ↗</a>'));
+for(const suffix of ['`','【補足】','〈注〉']) assert(originalProse.includes(`</a>${suffix}`),suffix);
+assert(!boundaryHtml.includes(suspect)&&originalProse.includes('〔出典未確認〕'));
+const reviewLinks=render(agentModule.exports.AgentsTab,{selected:{
+  report:JSON.stringify({keyFindings:[],claimReviews:[{...claimReviews[0],claim:`主張 ${suspect} と ${legit}。`,
+    reason:`理由 [参考](${exactUrl}) と [記録なし](${suspect})`,sources:[exactUrl]}]}),
+  agents:[{...syntheticAgent,text:`原文 ${exactUrl}`,toolSources:[legit]}],
+}});
+assert.deepEqual(hrefs(reviewLinks),[legit,exactUrl,exactUrl,legit],'review citations may use their own records but must not authorize raw research links');
+assert(reviewLinks.includes('記録なし〔出典未確認〕'),'keep the label of an unrecorded Markdown link');
+const notAccepted=render(IntegratedReport,{text:JSON.stringify({...reviewed,productInventory:[{...reviewed.productInventory[0],source:suspect,reviewStatus:'unverified'}],originalProductInventory:[{...reviewed.productInventory[0],source:suspect}]})});
+assert(!notAccepted.includes(suspect),'unchecked inventory links stay out of display');
+const embeddedProduct={id:'M3',name:`未確認商品 [商品ページ](${suspect}/name)`,price:`500円 ${suspect}/price`,
+  conditions:`要予約 ${suspect}/terms`,site:`掲載媒体 ${suspect}/site`,source:suspect,reviewReason:`理由 [確認先](${suspect}/reason)`};
+const inventoryWithUrls=render(IntegratedReport,{text:JSON.stringify({keyFindings:[],productInventory:[
+  {...reviewed.productInventory[0],source:exactUrl},
+  ...['unverified','rejected','future',undefined].map(reviewStatus=>({...embeddedProduct,reviewStatus})),
+],originalProductInventory:[embeddedProduct,{...embeddedProduct,source:exactUrl}]})});
+const productTables=[...inventoryWithUrls.matchAll(/<table\b[^>]*>[\s\S]*?<\/table>/g)].map(match=>match[0]);
+assert.equal(productTables.length,3);
+assert.deepEqual(hrefs(productTables[1]),[],'no unresolved product field creates a link');
+assert.deepEqual(hrefs(productTables[0]),[exactUrl],'adopted source retains its full query');
+assert.deepEqual(hrefs(productTables[2]),[exactUrl],'original rows link only to the adopted source, not embedded URLs');
+for(const table of productTables.slice(1)) {
+  for(const label of ['未確認商品','商品ページ','500円','要予約','掲載媒体','出典未確認']) assert(table.includes(label),label);
+}
+assert(productTables[1].includes('理由')&&productTables[1].includes('確認先'));
 const agentsHtml=renderAgents(reviewedClaims);
 assert(agentsHtml.includes('専門AIの原調査（未検証の主張を含む）'),'agent originals must be labeled unverified');
 assert(agentsHtml.includes('API応答取得≠全主張検証'));
@@ -368,4 +411,4 @@ async function checkChartLayout() {
   } finally { await browser.close(); }
 }
 if(process.argv.includes('--chart-layout')) checkChartLayout().catch(error=>{console.error(error);process.exitCode=1;});
-console.log(`PASS: ${report.keyFindings.length} legacy findings, ${report.actionPlan.length} legacy actions, ${report.detailSections.length} legacy chapters; reviewed inventory separation and reasons; scoped priorities/anchors; actual App agents branch with claim decisions, original text, old-report and partial-error coverage; table/list/URL safety.`);
+console.log(`PASS: ${report.keyFindings.length} legacy findings, ${report.actionPlan.length} legacy actions, ${report.detailSections.length} legacy chapters; reviewed inventory separation and reasons; scoped priorities/anchors; actual App agents branch with claim decisions, original text, old-report and partial-error coverage; exact recorded links, non-link product metadata and table/list/URL safety.`);

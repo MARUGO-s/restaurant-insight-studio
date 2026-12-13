@@ -9,7 +9,7 @@ const responseId = "resp_background_fixture";
 const synthesisModel = "gpt-6.3-astra";
 const historicalModel = "gpt-6.1-terra";
 const toolSource = "https://observed.test/source";
-const market = { id: "market", provider: "OpenAI", status: "done", text: "市場の調査記録", sources: [evidenceUrl] };
+const market = { id: "market", provider: "OpenAI", status: "done", text: "市場の調査記録", sources: [evidenceUrl], toolSources: [evidenceUrl] };
 const gourmet = { id: "gourmet", provider: "Google Gemini", status: "done", text: "媒体の調査記録", sources: [evidenceUrl], menuInventory: [] };
 const social = { id: "social", provider: "xAI Grok", status: "done", text: "Xで確認した調査記録", sources: [evidenceUrl] };
 const research = [
@@ -116,6 +116,177 @@ function providerResponse(status: "queued" | "in_progress" | "completed", model:
     } : {}),
   });
 }
+
+const courseList = "https://www.hotpepper.jp/strJ000000001/course/";
+const detail = new URL("../course_cnod01/", courseList).href;
+const plan = "https://r.gnavi.co.jp/plan/abcd12345678/plan-reserve/plan/plan_list/:c-1?sc_lid=plan_list_title";
+const encodedPlan = plan.replace(":c-", "%3Ac-");
+function savedCitations(urls: string[], observed: string[]) {
+  const d = fakeDatabase([{ ...historicalCost, request_status: "succeeded", model: synthesisModel,
+    request_metadata: { synthesis_background: true, provider_response_id: responseId, response_status: "completed" } }]);
+  const report = withIntegrityReviews(qualityReport(), [market, gourmet, social]);
+  report.claimReviews[1].sources = urls;
+  report.detailSections[0].sources = urls;
+  const text = JSON.stringify({ critique: "確認範囲を明記", report });
+  d.saved.synthesisDraft = { version: 1, requiredReportVersion: 3, responseStatus: "completed", responseId,
+    text, toolSources: observed, costId: historicalCost.id };
+  return { ...d, text, finish: () => d.calls.filter(c => c.name === "restaurant_insight_finish_job").at(-1)!.args };
+}
+
+Deno.test("source pass matches only the recorded GNAVI category URL with the same store, ID and query", async () => {
+  let calls = 0;
+  await withProvider(async () => { calls++; throw Error("unexpected fetch"); }, async () => {
+    for (const url of [plan, plan.replace("c-1", "c-2"), plan.replace("abcd", "abce"), plan + "x",
+      plan.replace("r.gnavi.co.jp", "other.test"), plan.replace(":c-", "%253Ac-")]) {
+      const d = savedCitations([url], [encodedPlan]);
+      await d.execute(2);
+      if (url === plan) {
+        assert.equal(d.finish().p_error, null);
+        assert.deepEqual(JSON.parse(d.saved.report_row.report).claimReviews[1].sources, [plan]);
+      } else assert.equal(d.finish().p_retryable, false);
+    }
+    assert.equal(calls, 0);
+  });
+});
+
+function courseHtml(url = detail) {
+  return `<link rel="canonical" href="${url}"><h2 class="courseNameText">宴会コース</h2>
+    <div class="courseDetailContent">利用人数 2名～ 品数 5品</div>
+    <div class="courseDetailPriceNumber">4,500</div><div class="courseMenu">前菜、スープ、魚料理、肉料理、デザート</div>`;
+}
+const html = (text: string) => new Response(text, { headers: { "Content-Type": "text/html; charset=UTF-8" } });
+Deno.test("source pass confirms one missing course for many citations once, including saved retries", async () => {
+  const d = savedCitations([detail, plan], [courseList, encodedPlan]);
+  const original = structuredClone(d.costs);
+  const calls: string[] = [];
+  await withProvider(async (target, init) => {
+    calls.push(`${init?.method} ${target} ${init?.redirect} ${init?.credentials}`);
+    return html(courseHtml());
+  }, async () => {
+    await d.execute(2);
+    assert.equal(d.finish().p_error, null);
+    const report = JSON.parse(d.saved.report_row.report);
+    assert.deepEqual(report.claimReviews[1], JSON.parse(d.text).report.claimReviews[1]);
+    assert.equal(report.qualityGate.hotpepperCourses.pages[0].url, detail);
+    assert.equal(report.qualityGate.hotpepperCourses.additionalGenerations, 0);
+    assert.deepEqual(report.qualityGate.planAliases, [{ url: plan, recorded: encodedPlan }]);
+    assert.equal(d.saved.synthesisDraft.text, d.text);
+    await d.execute(3);
+    assert.equal(d.finish().p_error, null);
+    assert.deepEqual(calls, [`GET ${detail} error omit`]);
+    assert.deepEqual(d.costs, original);
+  });
+});
+
+Deno.test("source pass refuses untrusted pages, redirects and excessive batches; no repeat even after a failure", async () => {
+  for (const [urls, response, count] of [
+    [[detail.replace("0001/", "0002/")], () => html(courseHtml()), 0],
+    [[detail + "?next=1", detail.replace(".jp/", ".jp.example/"), "https://other.test/x"], () => html(courseHtml()), 0],
+    [[1, 2, 3, 4].map(n => detail.replace("d01", `d0${n}`)), () => html(courseHtml()), 0],
+    [[detail], () => Response.redirect("https://other.test/"), 1],
+    [[detail], () => html(courseHtml(courseList)), 1],
+    [[detail], () => html(courseHtml().replace("courseMenu", "footer")), 1],
+    [[detail], () => html(courseHtml() + "x".repeat(524288)), 1],
+    [[detail], () => { throw Error("timeout"); }, 1],
+  ] as [string[], () => Response, number][]) {
+    const d = savedCitations(urls, [courseList]);
+    let calls = 0;
+    await withProvider(async () => { calls++; return response(); }, async () => {
+      for (const i of [2, 3]) {
+        await d.execute(i);
+        assert.equal(d.finish().p_retryable, false);
+        assert.match(d.finish().p_error, /claimReviews/);
+        assert.equal(d.saved.report_row, undefined);
+      }
+      assert.equal(calls, count);
+      assert.equal(d.costs.length, 1);
+    });
+  }
+});
+
+Deno.test("paid loop guard: empty or repeated output and the fourth cap are terminal even after another lease", async () => {
+  for (const fragments of [["   "], ["原稿の先頭です", "原稿の先頭です"], ["一つ目", "二つ目", "三つ目", "四つ目"]]) {
+    const d = fakeDatabase();
+    let posts = 0;
+    await withProvider(async (_, init) => {
+      if (init?.method === "POST") posts++;
+      return providerSegment(`resp_cap_${posts}`, "incomplete", fragments[posts - 1] ?? "新規購入禁止", undefined, "max_output_tokens");
+    }, async () => {
+      for (let i = 1; i <= fragments.length; i++) await d.execute(i);
+      const last = d.calls.filter(c => c.name === "restaurant_insight_finish_job").at(-1)!;
+      assert.equal(last.args.p_retryable, false);
+      await d.execute(fragments.length + 1);
+      assert.equal(posts, fragments.length);
+      assert.equal(d.costs.length, posts);
+      assert.equal(d.saved.report_row, undefined);
+    });
+  }
+});
+
+Deno.test("assigned source IDs resolve only inside evidence fields, never from generated lookalike ledgers", async () => {
+  for (const ref of ["SRC1", "SRC99"]) {
+    const d = fakeDatabase();
+    const r = withIntegrityReviews(qualityReport(), [market, gourmet, social]);
+    r.claimReviews[0].sources = [ref];
+    r.detailSections[0].sources = [ref];
+    Object.assign(r, { qualityGate: { sourceLedger: { SRC99: evidenceUrl } } });
+    const text = JSON.stringify({ critique: "検証結果", report: r });
+    let calls = 0, prompt = "";
+    await withProvider(async (_, init) => {
+      calls++; prompt = JSON.parse(String(init?.body)).input;
+      return providerSegment(responseId, "completed", text);
+    }, async () => {
+      await d.execute(1);
+      assert.ok(prompt.includes(`"SRC1":"${evidenceUrl}"`));
+      assert.equal(d.saved.synthesisDraft.text, text);
+      await d.execute(2);
+      assert.equal(calls, 1);
+      if (ref === "SRC1") {
+        const report = JSON.parse(d.saved.report_row.report);
+        assert.deepEqual(report.claimReviews[0].sources, [evidenceUrl]);
+        assert.deepEqual(report.detailSections[0].sources, [evidenceUrl]);
+        assert.equal(report.qualityGate.sourceLedger.SRC99, undefined);
+      } else assert.equal(d.saved.report_row, undefined);
+    });
+  }
+});
+
+Deno.test("legacy note candidates require a new independent page receipt once; no guessed, redirected or empty sources", async () => {
+  const post = "https://x.com/example/status/1234567890123456789";
+  const listing = "https://hitosara.com/0000000001/";
+  const desc = "実際に確認した投稿の一部を表示しています。";
+  const card = `<meta property="og:url" content="${post}"><meta property="og:description" content="${desc}"><title>Example on X: ${desc} / X</title>`;
+  const page = `<link rel="canonical" href="${listing}"><title>店舗案内</title><body><article>${"掲載中の店舗情報を参照。".repeat(16)}</article></body>`;
+  const original = market.text;
+  try {
+    for (const mode of ["valid", "missing-note", "missing-origin", "new", "query", "wrong-id", "shell", "not-approved", "redirect"]) {
+      const urls = mode === "not-approved" ? ["https://unlisted.test/menu/"] : mode === "query" ? [listing + "?item=2"] : [post, listing];
+      const observed = mode === "missing-origin" ? [] : urls.map(u => new URL(u).origin + "/recorded");
+      const d = savedCitations(urls, observed);
+      if (mode === "new") d.saved.sourceIndex = [evidenceUrl];
+      market.text = original + (mode === "missing-note" ? "" : " " + urls.join(" "));
+      let count = 0;
+      await withProvider(async (url, init) => {
+        count++;
+        assert.equal(init?.method, "GET"); assert.equal(init?.redirect, "error"); assert.equal(init?.credentials, "omit");
+        if (mode === "redirect") return new Response(null, { status: 302 });
+        if (mode === "shell") return html("<title>loading</title>");
+        if (String(url) === post) return html(mode === "wrong-id" ? card.replace(post, post + "1") : card);
+        assert.equal(String(url), listing);
+        return html(page);
+      }, async () => {
+        await d.execute(2); await d.execute(3);
+        assert.equal(count, ["valid", "wrong-id", "shell", "redirect"].includes(mode) ? 2 : 0, mode);
+        assert.equal(d.saved.synthesisDraft.text, d.text);
+        assert.equal(d.costs.length, 1);
+        if (mode === "valid") {
+          assert.equal(d.finish().p_error, null);
+          assert.equal(JSON.parse(d.saved.report_row.report).qualityGate.publicPageChecks.pages.length, 2);
+        } else { assert.equal(d.finish().p_retryable, false); assert.ok(!d.saved.report_row); }
+      });
+    }
+  } finally { market.text = original; }
+});
 
 Deno.test("ordinary synthesis submits once and polls the same background response through quality validation", async () => {
   const d = fakeDatabase([historicalCost]);
@@ -298,7 +469,7 @@ Deno.test("non-limit incomplete responses and provider failures cannot start a p
         assert.equal(failure.args.p_retryable, false);
         assert.ok(failure.args.p_error);
         // A provider refusal remains noncontinuable even if the saved attempt is rechecked.
-        if (status === "incomplete") await d.execute(2);
+        await d.execute(2);
         assert.equal(posts, 1);
         assert.equal(d.costs.length, 1);
         assert.equal(d.saved.report_row, undefined);
@@ -452,7 +623,9 @@ Deno.test("market research keeps using Terra and its own cost operation", async 
     assert.equal(payload.model, historicalModel);
     assert.equal(payload.stream, true);
     assert.deepEqual(payload.tools, [{ type: "web_search" }]);
-    const response = { id: "resp_market", model: historicalModel, status: "completed", output_text: "市場の調査結果",
+    assert.deepEqual(payload.include, ["web_search_call.action.sources"]);
+    const response = { id: "resp_market", model: historicalModel, status: "completed", output_text: "市場の調査結果 https://example.test/prose-only",
+      output: [{ type: "web_search_call", status: "completed", action: { sources: [{ url: toolSource }] } }],
       usage: { input_tokens: 100, output_tokens: 200 } };
     return new Response(`data: ${JSON.stringify({ type: "response.completed", response })}\n\n`);
   }, async () => {
@@ -464,6 +637,7 @@ Deno.test("market research keeps using Terra and its own cost operation", async 
     const finish = d.calls.find(call => call.name === "restaurant_insight_finish_job");
     assert.ok(finish);
     assert.equal(finish.args.p_error, null);
+    assert.deepEqual(finish.args.p_output.sources, [toolSource]);
     assert.equal(finish.args.p_output.provider, "OpenAI · GPT-6.1 Terra");
   });
 });

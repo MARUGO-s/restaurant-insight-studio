@@ -4,7 +4,7 @@ import { socialResearch, loadSocialBaseline, buildSynthesisPrompt } from "../fun
 const input = { storeName: "対象店", storeUrl: "https://store.example/", groupName: "系列", selectedSites: [{ id: "tabelog", name: "食べログ", url: "https://tabelog.com/test/" }] };
 const source = "https://x.com/visitor/status/123";
 const baseText = "2026-10-20 料理への好意と接客の反例。価格と予約条件は未確認。古い声を現在と断定しない。".repeat(30);
-const base = (): Baseline => ({ reportId: "prior-report", runId: "prior-run", userId: "owner", input, startedAt: "2026-11-01T01:00:00Z", runStatus: "done", output: { status: "done", text: baseText, sources: [source] } });
+const base = (): Baseline => ({ reportId: "prior-report", runId: "prior-run", userId: "owner", input, startedAt: "2026-11-01T01:00:00Z", runStatus: "done", output: { status: "done", text: baseText, sources: [source], toolSources: [source] } });
 const audit = () => ({ identityMatch: true, baselineAdequate: true, counterevidenceReviewed: true, needsFullResearch: false,
   coverage: Object.fromEntries(COVERAGE_TOPICS.map(key => [key, "retained"])), searchTerms: ["対象店 新宿 不満"], gaps: ["新しい予約体験は見つからない"] });
 const deltaText = () => "最新順と別表記で検索。新着の利用者体験は0件。接客への反例を含む前回ノートを保持し、現在の接客を保証しない。検索範囲の限界は残る。".repeat(4);
@@ -22,6 +22,20 @@ Deno.test("other owner, trash, deleted run, failed job and insufficient evidence
     { output: { ...base().output, status: "partial" } }, { output: { ...base().output, sources: [] } }, { output: { ...base().output, text: "too short" } }]) {
     assert.equal(planSocialResearch(input, "owner", "social_recent", now(), { ...base(), ...patch }).mode, "full");
   }
+});
+Deno.test("only recorded social citations qualify and count for reuse", () => {
+  const b = base();
+  const plan = () => planSocialResearch(input, "owner", "social_recent", now(), b);
+  delete b.output.toolSources;
+  assert.equal(plan().mode, "full");
+  b.output.toolSources = [];
+  assert.equal(plan().mode, "full");
+  b.output.toolSources = [source];
+  b.output.sources.push("https://x.com/other/status/789");
+  const p = plan();
+  assert.equal(p.mode, "incremental");
+  assert.equal(reuseInfo(p, []).retainedSources, 1);
+  assert.deepEqual(mergeDelta(p, { text: deltaText(), sources: [] }, parseDelta(audited())!.audit).sources, [source]);
 });
 Deno.test("seven-day refresh cannot be extended indefinitely by incremental updates", () => {
   const b = base();

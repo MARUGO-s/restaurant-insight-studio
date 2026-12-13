@@ -12,7 +12,7 @@ import { LoginForm } from "./LoginForm";
 import { MergeDialog, mergeSelectionError, type MergeReport } from "./MergeDialog";
 import { clearRememberedLogin, loadRememberedLogin, offerBrowserPasswordSave, rememberedLoginMatches, saveRememberedLogin } from "./lib/remembered-login";
 import { invoke } from "./lib/api";
-import { IntegratedReport, TextPanel, SourceLinks, SpecialistResearch } from "./ReportView";
+import { IntegratedReport, TextPanel, SourceLinks, SpecialistResearch, recordedLinks } from "./ReportView";
 import { lineageSessionId, OwnerReportLineage } from "./OwnerReportLineage";
 import { ReportShareControls } from "./ReportShareControls";
 import { TrashPage, TrashIcon, DeleteReportDialog, reportDate } from "./ReportTrash";
@@ -34,7 +34,7 @@ type DirectPageReceipt = {
   reason?: string;
   truncated?: boolean;
 };
-type Agent = { id: string; provider: string; status: "done" | "partial" | "error"; text: string; sources: string[]; error?: string; directPages?: DirectPageReceipt[] };
+type Agent = { toolSources?: string[]; id: string; provider: string; status: "done" | "partial" | "error"; text: string; sources: string[]; error?: string; directPages?: DirectPageReceipt[] };
 type Followup = { question: string; answer: string; sources: string[]; at: string };
 type SiteTarget = { id: string; name: string; url: string };
 type Report = {
@@ -887,7 +887,7 @@ export default function App() {
             {tab === "report" && !signingOut && isMergedReport(selected) && !isSharedReport(selected) &&
               <OwnerReportLineage key={JSON.stringify([session.user.id, epoch, ownerLineageEpoch, selected.id, selected.storeName, selected.storeUrl])} ownerId={session.user.id} reportId={selected.id} />}
             {tab === "report" && <article className="panel report-panel"><IntegratedReport text={selected.report}/><details className="sources-block"><summary>統合レポートの参照URLを見る</summary><p className="muted small">各主張の根拠と確認範囲は本文に記載しています。URLがあるだけで、ページ全文の取得や事実の正しさを保証するものではありません。</p><SourceLinks sources={selected.reportSources}/></details></article>}
-            {tab === "agents" && <div className="agent-stack">{selected.agents.map((agent) => <article className="panel agent-panel" key={agent.id}><header><div className={`role-icon ${agent.id === "market" ? "market" : agent.id === "gourmet" ? "gourmet" : "social"}`}>{agent.id.startsWith("social") ? "X" : agent.id[0].toUpperCase()}</div><div><b>{agentTitle(agent.id)}</b><small>{agent.provider}</small></div><span className={`agent-state ${agent.status}`}>{agent.status === "done" ? "応答取得済み" : agent.status === "partial" ? "一部取得" : "取得失敗"}</span></header><DirectPageStatus pages={agent.directPages}/><SpecialistResearch text={agent.text} agentId={agent.id} reportText={selected.report} error={agent.error}/><details className="sources-block"><summary>担当AIが検索・参照したURL</summary><p className="muted small">検索候補や閲覧できなかったページも含まれます。採用した根拠は調査本文を確認してください。</p><SourceLinks sources={agent.sources}/></details></article>)}</div>}
+            {tab === "agents" && <div className="agent-stack">{selected.agents.map((agent) => <article className="panel agent-panel" key={agent.id}><header><div className={`role-icon ${agent.id === "market" ? "market" : agent.id === "gourmet" ? "gourmet" : "social"}`}>{agent.id.startsWith("social") ? "X" : agent.id[0].toUpperCase()}</div><div><b>{agentTitle(agent.id)}</b><small>{agent.provider}</small></div><span className={`agent-state ${agent.status}`}>{agent.status === "done" ? "応答取得済み" : agent.status === "partial" ? "一部取得" : "取得失敗"}</span></header><DirectPageStatus pages={agent.directPages}/><SpecialistResearch sources={recordedLinks(agent)} text={agent.text} agentId={agent.id} reportText={selected.report} error={agent.error}/><details className="sources-block"><summary>出典の記録があるURL</summary><p className="muted small">検索結果への掲載は、本文を取得できたことや主張が正しいことを保証しません。</p><SourceLinks sources={recordedLinks(agent)}/></details></article>)}</div>}
             {tab === "critique" && <article className="panel report-panel"><div className="panel-kicker">FACT CHECK</div><h3>統合担当による反証・根拠の照合</h3><p className="muted small">専門AIの調査を照合し、採用・修正・保留した判断と理由を示します。同じ資料の転載や同じモデルによる再確認は、独立した証拠として数えません。</p><TextPanel text={selected.critique}/><div className="sources-block"><b>検証時の参照URL</b><SourceLinks sources={selected.critiqueSources}/></div></article>}
             <section className="panel qa-panel"><div className="qa-heading"><div><span className="panel-kicker">REPORT FOLLOW-UP</span><h3>レポートに質問する</h3></div><span>この調査結果を引き継いで回答</span></div>
               <div className="conversation">{selected.followups.map((item,index) => <div className="qa-pair" key={`${item.at}-${index}`}><div className="question-bubble">{item.question}</div><div className="answer-bubble"><TextPanel text={item.answer}/><SourceLinks sources={item.sources}/></div></div>)}</div>

@@ -3,9 +3,9 @@ import { finalizeSynthesis, synthesize, NonBillableSynthesisError, buildResearch
 import { evidenceUrl, qualityInput, qualityReport } from "./report_quality_fixture.ts";
 
 export const integrityAgents = () => [
-  { id: "market", provider: "OpenAI", status: "done" as const, text: "公式の人数条件は未確認。", sources: [evidenceUrl] },
-  { id: "gourmet", provider: "Google Gemini", status: "done" as const, text: "注文が通りにくい。予約で離脱しやすい。", sources: [evidenceUrl], menuInventory: [] as any[] },
-  { id: "social", provider: "xAI Grok", status: "done" as const, text: "読めた投稿は限定的。", sources: [] },
+  { id: "market", provider: "OpenAI", status: "done" as const, text: "公式の人数条件は未確認。", sources: [evidenceUrl], toolSources: [evidenceUrl] },
+  { id: "gourmet", provider: "Google Gemini", status: "done" as const, text: "注文が通りにくい。予約で離脱しやすい。", sources: [evidenceUrl], toolSources: [evidenceUrl], menuInventory: [] as any[] },
+  { id: "social", provider: "xAI Grok", status: "done" as const, text: "読めた投稿は限定的。", sources: [] as string[], toolSources: [] as string[] },
 ];
 export function integrityReport(): any {
   const base = qualityReport();
@@ -20,6 +20,7 @@ const finish = (report = integrityReport(), agents = integrityAgents()) => final
 Deno.test("synthesis prompt supplies recorded source URLs rather than requiring guessed citation reconstruction", () => {
   const agents = integrityAgents();
   const recorded = "https://example.test/articles/unique-recorded-source?edition=2";
+  agents[1].toolSources!.push(recorded);
   agents[1].sources.push(recorded);
   const prompt = buildSynthesisPrompt(qualityInput, agents);
   assert.ok(prompt.includes(JSON.stringify(recorded)));
@@ -28,6 +29,39 @@ Deno.test("synthesis prompt supplies recorded source URLs rather than requiring 
   assert.match(prompt, /未記録.*取得.*出典/);
 });
 
+Deno.test("source ledger never upgrades note-only URLs or ungrounded inventory to observed evidence", async () => {
+  const fake = "https://example.test/guessed";
+  for (const i of [0, 1, 2]) {
+    const agents = integrityAgents();
+    const r = integrityReport();
+    agents[i].text += ` 候補 ${fake}`;
+    agents[i].sources.push(fake);
+    Object.assign(agents[i], { toolSources: [evidenceUrl] });
+    r.claimReviews[i].decision = "supported";
+    r.claimReviews[i].sources = [fake];
+    await assert.rejects(() => finish(r, agents), /追跡可能/);
+    const prompt = buildSynthesisPrompt(qualityInput, agents);
+    assert.ok(!prompt.includes(fake));
+    assert.ok(agents[i].text.includes(fake));
+  }
+});
+
+Deno.test("unobserved citations cannot hide in nested server field names or uppercase URL schemes", async () => {
+  for (const value of [{ qualityGate: "https://example.test/unseen" }, { body: "HTTPS://example.test/unseen" }]) {
+    const r = integrityReport(); Object.assign(r.detailSections[0], value);
+    await assert.rejects(() => finish(r), /追跡/);
+  }
+});
+Deno.test("a structured search URL is not shortened to authorize a different query", async () => {
+  const agents = integrityAgents(), r = integrityReport();
+  const base = "https://example.test/path?value=a";
+  agents[0].toolSources!.push(base + "!");
+  r.claimReviews[0].sources = [base];
+  await assert.rejects(() => finish(r, agents), /追跡可能/);
+  assert.ok(buildSynthesisPrompt(qualityInput, agents).includes(base + "!"));
+  r.claimReviews[0].sources = [base + "!"];
+  await finish(r, agents);
+});
 Deno.test("v3 requires per-agent verbatim claim reviews, decisions and traceable evidence", async () => {
   const r = integrityReport(); delete r.claimReviews;
   await assert.rejects(() => finish(r), /claimReviews/);
@@ -134,6 +168,7 @@ Deno.test("unverified or rejected specialist assertion cannot return as a confir
 
 function inventoryCase() {
   const agents = integrityAgents();
+  agents[1].toolSources!.push("https://gorp.jp/example/course");
   agents[1].sources.push("https://gorp.jp/example/course");
   agents[1].menuInventory! = ["M1", "M2", "M3", "M4"].map(id => ({ id, name: `貸切${id}`, price: "8000円税込・1人", conditions: "20〜60人", site: "Google マップ（gorp.jp連携）", source: "https://gorp.jp/example/course" }));
   // A correctly labelled second item exercises confirmed independently.
@@ -204,16 +239,22 @@ Deno.test("known gorp URL cannot be accepted as Google Maps merely by marking a 
   }
 });
 
-Deno.test("legacy completed drafts retain their original inventory/source contract without new review requirements", async () => {
+Deno.test("legacy completed drafts retain original inventory but only promote independently recorded URLs", async () => {
   const agents = integrityAgents();
-  agents[1].menuInventory = [{ id: "M1", name: "旧商品", price: "8000円", conditions: "未確認", site: "元媒体表記", source: "https://legacy.test/menu" }];
+  const observed = "https://legacy.test/menu";
+  agents[1].toolSources!.push(observed);
+  const original = [
+    { id: "M1", name: "旧商品", price: "8000円", conditions: "未確認", site: "元媒体表記", source: observed },
+    { id: "M2", name: "未確認商品", price: "6000円", conditions: "未確認", site: "元媒体表記", source: "https://legacy.test/unseen" },
+  ];
+  agents[1].menuInventory = structuredClone(original);
   const { requiredReportVersion: _newGate, ...legacy } = draft(qualityReport());
   const saved = await finalizeSynthesis(qualityInput, agents, legacy);
   const report = JSON.parse(saved.report_row.report);
   assert.equal(report.qualityGate.version, 2);
-  assert.deepEqual(report.productInventory, agents[1].menuInventory);
+  assert.deepEqual(report.productInventory, original);
   assert.equal(Object.hasOwn(report, "originalProductInventory"), false);
-  assert.ok(saved.report_row.report_sources.includes("https://legacy.test/menu"));
+  assert.deepEqual(saved.report_row.report_sources, [evidenceUrl, observed]);
 });
 
 Deno.test("fresh generations cannot opt out of v3; stored responses retain the gate on free retry", async () => {

@@ -1,3 +1,4 @@
+import { load } from "npm:cheerio@1.1.2/slim";
 import { type DirectPageKind, extractDirectPage, extractRenderedDirectPage, renderedPageSelectors } from "./direct-page-html.ts";
 import { extractGoogleMapsProfile, googleMapsPlacePath, MAPS_ADDRESS_SELECTOR, MAPS_BROWSER_HOST_PATTERNS, MAPS_NAME_SELECTOR } from "./google-maps-profile.ts";
 import storeCatalog from "./store-catalog.json" with { type: "json" };
@@ -65,6 +66,12 @@ function tabelogPath(url: URL | null) {
 function tabelogCourseDetail(url: URL | null) {
   if (!url || url.search || !TABLELOG_HOSTS.has(url.hostname)) return null;
   return url.pathname.replace(/\/$/, "").match(TABLELOG_COURSE_DETAIL);
+}
+
+export function tabelogCourseReceiptPath(value: string) {
+  const url = httpsUrl(value);
+  if (!url || value !== url.origin + url.pathname) return undefined;
+  return tabelogCourseDetail(url)?.[0];
 }
 
 function listedCourseDetail(href: string, list: URL) {
@@ -409,14 +416,87 @@ function createBrowserFallbacks(get: typeof fetch, renderer: BrowserRunConfig | 
   };
 }
 
-export async function verifyTabelogCourseSources(sources: string[], saved: DirectPage[], renderer?: BrowserRunConfig, get: typeof fetch = fetch) {
+// Only direct course pages under a recorded list. No browser/API fallback or redirects.
+// Legacy drafts predate the source index. Neither an origin match nor a
+// note is evidence: they only narrow which public pages we may read once.
+export function legacyPageTargets(missing: string[], notes: string[], observed: string[], trustedHosts: string) {
+  const origins = new Set(observed.map(s => httpsUrl(s)?.origin));
+  const written = new Set(notes);
+  const approved = new Set(trustedHosts.split(",").map(s => s.trim()).filter(s => /^(?:[a-z0-9-]+\.)+jp$/.test(s)));
+  const targets = [...new Set(missing)].filter(value => {
+    const url = httpsUrl(value);
+    if (!url || url.href !== value || !written.has(value) || !origins.has(url.origin) || url.search || url.hash) return false;
+    if (url.hostname === "x.com") return /^\/[A-Za-z0-9_]{1,15}\/status\/\d{15,20}$/.test(url.pathname);
+    if (url.hostname === "hitosara.com") return /^\/\d{10}\/$/.test(url.pathname);
+    if (url.hostname === "tabelog.com") return /^\/[a-z]{2,20}\/A\d{4}\/A\d{6}\/\d{8}\/$/.test(url.pathname);
+    // Explicit operator-owned host allowlist only. No general URL fetcher.
+    return approved.has(url.hostname) && /^\/(?:[a-zA-Z0-9_-]{1,48}\/)?(?:faq|menu)\/?$/.test(url.pathname);
+  });
+  return targets.length <= 8 ? targets : [];
+}
+async function readPublicHtml(url: string, limit: number) {
+  const response = await fetch(url, { method: "GET", redirect: "error", credentials: "omit",
+    headers: { Accept: "text/html" }, signal: AbortSignal.timeout(8000) });
+  const type = response.headers.get("content-type") ?? "";
+  if (response.status !== 200 || response.redirected || (response.url && response.url !== url) || !/^text\/html(?:;|$)/i.test(type)) {
+    discardBody(response);
+    throw new Error("指定したページのHTMLを確認できません");
+  }
+  return load(await readBoundedText(response, type, limit));
+}
+export async function verifyLegacyPages(targets: string[]) {
+  const results = await Promise.all(targets.map(async url => {
+    try {
+      const $ = await readPublicHtml(url, 1024 * 1024);
+      $("script,style,noscript,template,nav,footer,header").remove();
+      const title = $("title").text().trim();
+      if (!title || /404|見つかりません|access denied|captcha|just a moment|ログインが必要/i.test(title)) return null;
+      const post = new URL(url).hostname === "x.com";
+      const identity = post ? $('meta[property="og:url"]') : $('link[rel="canonical"]');
+      if (identity.length !== 1 || identity.attr(post ? "content" : "href") !== url) return null;
+      const text = post ? $('meta[property="og:description"]').attr("content")?.trim() : $("body").text().replace(/\s+/g, " ").trim();
+      if (!text || (post ? text.length < 12 || !title.includes(text) || !title.includes("on X") : text.length < 100)) return null;
+      return { url, retrievedAt: new Date().toISOString(), kind: post ? "post_preview" : "public_html", text: text.slice(0, 4000) };
+    } catch { return null; }
+  }));
+  return results.filter(p => p !== null);
+}
+
+export function hotpepperTargets(missing: string[], toolSources: string[]) {
+  const lists = new Set(toolSources);
+  const targets = [...new Set(missing)].filter(url => {
+    const match = /^(https:\/\/www\.hotpepper\.jp\/strJ\d{9}\/)course_cno[a-z]\d{2,4}\/$/.exec(url);
+    return match && lists.has(`${match[1]}course/`);
+  });
+  return targets.length <= 3 ? targets : [];
+}
+
+export async function verifyHotpepperCourses(missing: string[], toolSources: string[]) {
+  const targets = hotpepperTargets(missing, toolSources);
+  const pages = await Promise.all(targets.map(async url => {
+    try {
+      const $ = await readPublicHtml(url, 512 * 1024);
+      $("script,style,noscript,template").remove();
+      const canonical = $('link[rel="canonical"]');
+      const name = $(".courseNameText").text().trim();
+      const price = $(".courseDetailPriceNumber").text().trim();
+      const details = $(".courseDetailContent").text().trim();
+      const menu = $(".courseMenu").text().trim();
+      if (canonical.length !== 1 || canonical.attr("href") !== url || !name || !/^\d[\d,]*$/.test(price)
+        || !details.includes("利用人数") || !details.includes("品数") || menu.length < 10) return null;
+      return { url, retrievedAt: new Date().toISOString(), text: [name, price, details, menu].join("\n").slice(0, 8000) };
+    } catch { return null; }
+  }));
+  return pages.filter(page => page !== null);
+}
+
+export function tabelogTargets(sources: string[], saved: DirectPage[]) {
   const parents = new Set(saved.flatMap((page) => {
     if (page.kind !== "tabelog-courses" || page.status !== "retrieved" || !page.text?.trim() || !page.retrievedAt) return [];
     const url = httpsUrl(page.url);
     const store = tabelogPath(url);
     return url && !url.search && store && withTrailingSlash(url.pathname) === `${store}/party/` ? [store] : [];
   }));
-  if (!parents.size) return [];
   // Group only spelling variants of an individual detail, never adjacent course IDs.
   const requests = new Map<string, Set<string>>();
   for (const source of sources) {
@@ -428,8 +508,12 @@ export async function verifyTabelogCourseSources(sources: string[], saved: Direc
     }
     requests.get(detail[0])!.add(source);
   }
-  if (!requests.size) return [];
-  const entries = [...requests];
+  return requests;
+}
+
+export async function verifyTabelogCourseSources(sources: string[], saved: DirectPage[], renderer?: BrowserRunConfig, get: typeof fetch = fetch) {
+  const entries = [...tabelogTargets(sources, saved)];
+  if (!entries.length) return [];
   const deadline = browserTiming.now() + PAGE_COLLECTION_BUDGET_MS;
   const pages = await Promise.all(entries.map(([path]) => fetchPage("tabelog-course-detail", `https://tabelog.com${path}`, get)));
   await createBrowserFallbacks(get, renderer, deadline, browserTiming)(pages);
