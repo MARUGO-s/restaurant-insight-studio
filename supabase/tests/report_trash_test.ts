@@ -1,6 +1,15 @@
 import { strict as assert } from "node:assert";
 import { manageReport, parseTrashCursor, requestJson, answerQuestion } from "../functions/restaurant-analysis/core.ts";
 const id = "11111111-2222-4333-8444-555555555555";
+function reportLookup(row: { user_id: string; source: string; deleted_at?: string }) {
+  return (table: string) => {
+    assert.equal(table, "restaurant_insight_reports");
+    return { select: () => ({ eq: (column: string, value: string) => {
+      assert.deepEqual([column, value], ["id", id]);
+      return { maybeSingle: async () => ({ data: { id, ...row }, error: null }) };
+    } }) };
+  };
+}
 Deno.test("trash cursor preserves database microseconds and rejects injected query fragments", () => {
   const at = "2026-10-31T05:39:20.123456+00:00";
   assert.deepEqual(parseTrashCursor(btoa(JSON.stringify({at,id}))), {at,id});
@@ -9,10 +18,17 @@ Deno.test("trash cursor preserves database microseconds and rejects injected que
 });
 Deno.test("permanent deletion requires true confirmation and binds the authenticated owner", async () => {
   const calls:any[]=[];
-  const admin={rpc:async(name:string,args:any)=>{calls.push({name,args});return {data:{deleted:true},error:null};}};
+  const admin={
+    from: reportLookup({ user_id: "authenticated-owner", source: "insight_studio" }),
+    rpc:async(name:string,args:any)=>{calls.push({name,args});return {data:{deleted:true},error:null};},
+  };
   for (const confirm of [undefined,false,"true",1]) await assert.rejects(()=>manageReport({},admin,"authenticated-owner",{action:"delete_report",reportId:id,confirm}), /確認/);
   assert.equal(calls.length,0);
   assert.deepEqual(await manageReport({},admin,"authenticated-owner",{action:"delete_report",reportId:id,confirm:true,userId:"attacker"}),{deleted:true,reportId:id});
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].name,"restaurant_insight_manage_report");
+  assert.equal(calls[0].args.p_action,"delete");
+  assert.equal(calls[0].args.p_confirm,true);
   assert.equal(calls[0].args.p_user_id,"authenticated-owner");
   assert.equal(calls[0].args.p_report_id,id);
 });
@@ -31,6 +47,12 @@ Deno.test("late provider usage updates never restore links removed by permanent 
 Deno.test("a trashed report rejects questions before any provider call", async()=>{
   const oldFetch=globalThis.fetch;let sent=false;
   globalThis.fetch=async()=>{sent=true;throw Error("should not send");};
-  const db={from:()=>({select:()=>({eq:()=>({eq:()=>({single:async()=>({data:{deleted_at:"2026-10-31T05:00:00Z"},error:null})})})})})};
-  try {await assert.rejects(()=>answerQuestion(db,"owner",{reportId:id,question:"質問"},{}),/復元/);assert.equal(sent,false);}finally{globalThis.fetch=oldFetch;}
+  const ask = (source: string) => answerQuestion({
+    from: reportLookup({ user_id: "owner", source, deleted_at: "2026-10-31T05:00:00Z" }),
+  }, "owner", { reportId: id, question: "質問" }, {});
+  try {
+    await assert.rejects(() => ask("gourmet_checker"), /復元/);
+    await assert.rejects(() => ask("insight_studio"), /レポートが見つかりません/);
+    assert.equal(sent,false);
+  } finally { globalThis.fetch=oldFetch; }
 });

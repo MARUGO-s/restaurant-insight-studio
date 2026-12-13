@@ -57,13 +57,20 @@ Deno.test("queue stores original normalized focus for every retry and omits empt
   Deno.env.set("OPENAI_API_KEY", "test-only"); Deno.env.set("GEMINI_API_KEY", "test-only"); Deno.env.set("XAI_API_KEY", "test-only");
   const calls: any[] = [];
   const db = {
-    from: () => ({ select: () => ({ eq: () => ({ gte: async () => ({ count: 0, error: null }) }) }) }),
+    from(table: string) {
+      if (table === "restaurant_insight_reference_files") {
+        return { select: () => ({ is: () => ({ eq: () => ({ order: async () => ({ data: [], error: null }) }) }) }) };
+      }
+      assert.equal(table, "restaurant_insight_runs");
+      return { select: () => ({ eq: () => ({ gte: async () => ({ count: 0, error: null }) }) }) };
+    },
     rpc: async (name: string, args: any) => { calls.push({ name, args }); return { data: "test-run", error: null }; },
   };
   try {
     assert.equal(await queueAnalysis(db, "owner", { ...input, researchFocus: ` ${focus} ` }), "test-run");
     assert.equal(calls[0].name, "restaurant_insight_queue_run");
     assert.equal(calls[0].args.p_input.researchFocus, focus);
+    assert.deepEqual(calls[0].args.p_input.referenceFilesUsed, []);
     await queueAnalysis(db, "owner", { ...input, researchFocus: "\n　" });
     assert.equal(Object.hasOwn(calls[1].args.p_input, "researchFocus"), false);
     await assert.rejects(() => queueAnalysis(db, "owner", { ...input, researchFocus: "x".repeat(2001) }), /2,000文字以内/);

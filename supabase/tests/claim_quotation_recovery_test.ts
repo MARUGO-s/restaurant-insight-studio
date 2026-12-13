@@ -688,6 +688,7 @@ Deno.test("quotation and coverage recovery compose without trusting model audit 
   assert.equal(saved.claimReviews[0].claim, raw);
   assert.equal(saved.qualityGate.version, 3);
   assert.equal(saved.qualityGate.claimQuotationRecovery.status, "recovered");
+  assert.ok("sourceRecovery" in result);
   assert.equal(result.sourceRecovery.status, "recovered");
   assert.deepEqual(saved.researchCoverage.find((r: any) => r.targetId === "tabelog").sources, [parent]);
   assert.deepEqual({ agents, completed }, snapshot); assert.deepEqual(result.synthesisDraft, completed);

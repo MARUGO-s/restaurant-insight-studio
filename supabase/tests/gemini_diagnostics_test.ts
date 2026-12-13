@@ -97,7 +97,14 @@ Deno.test("three independent providers are required for synthesis and missing Ge
   assert.throws(() => requireResearchProviders(complete.slice(0, 2)), /3社すべて/);
   const restore = keys(); Deno.env.delete("GEMINI_API_KEY");
   try {
-    await assert.rejects(() => queueAnalysis({ from: () => { throw new Error("Should not write"); } }, "owner", { storeName: "店", storeUrl: "https://example.test", selectedSites: [{ id: "tabelog", name: "食べログ", url: "" }] }), /3社のAPIキー/);
+    const db = {
+      from(table: string) {
+        assert.equal(table, "restaurant_insight_reference_files");
+        return { select: () => ({ is: () => ({ eq: () => ({ order: async () => ({ data: [], error: null }) }) }) }) };
+      },
+      rpc: () => assert.fail("Should not queue without a Gemini key"),
+    };
+    await assert.rejects(() => queueAnalysis(db, "owner", { storeName: "店", storeUrl: "https://example.test", selectedSites: [{ id: "tabelog", name: "食べログ", url: "" }] }), /3社のAPIキー/);
   } finally { restore(); }
 });
 

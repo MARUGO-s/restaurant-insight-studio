@@ -64,6 +64,7 @@ Deno.test("unread coverage detail is removed only with an observed selected pare
   const original = report(), originalJson = JSON.stringify(original), d = draft(original);
   assert.throws(() => validateReportQuality(original, input, [parent]), /追跡できない/);
   const result = await finalizeSynthesis(input, agents(), d);
+  assert.ok("sourceRecovery" in result);
   const recovered = JSON.parse(result.report_row.report), expected = structuredClone(original);
   expected.researchCoverage.find((r: any) => r.targetId === "tabelog").sources = [parent];
   delete recovered.qualityGate; delete recovered.productInventory;
@@ -82,6 +83,7 @@ Deno.test("v3 coverage recovery ignores model-owned raw inventory and preserves 
     const value = { ...original, originalProductInventory: [{ source: "https://invented.test/raw" }] };
     const completed = { ...draft(value), requiredReportVersion: 3 as const };
     const result = await finalizeSynthesis(input, agents(), completed);
+    assert.ok("sourceRecovery" in result);
     const recovered = JSON.parse(result.report_row.report), expected = structuredClone(original);
     expected.researchCoverage.find((r: any) => r.targetId === "tabelog").sources = [parent];
     assert.deepEqual(recovered.originalProductInventory, []);
@@ -134,8 +136,11 @@ Deno.test("full quality gate still rejects missing chapters and broken action li
 });
 Deno.test("known detail references are retained and automatic recovery is idempotent", async () => {
   const valid = await finalizeSynthesis(input, agents(), { ...draft(), toolSources: [parent, unread] });
+  assert.ok("sourceRecovery" in valid);
   assert.equal(valid.sourceRecovery.status, "unchanged"); assert.ok(JSON.parse(valid.report_row.report).researchCoverage.at(-1).sources.includes(unread));
   const first = await finalizeSynthesis(input, agents(), draft()), second = await finalizeSynthesis(input, agents(), draft());
+  assert.ok("sourceRecovery" in first);
+  assert.ok("sourceRecovery" in second);
   assert.deepEqual(first.sourceRecovery.corrections, second.sourceRecovery.corrections);
   assert.equal(first.sourceRecovery.originalSha256, second.sourceRecovery.originalSha256);
 });
@@ -329,6 +334,7 @@ Deno.test("course detail recovery is scoped to the store with a fetched course l
     await assert.rejects(() => finalizeSynthesis(input, noVerifiedList, completed), /追跡可能なURL/);
     const known = { ...completed, toolSources: [...completed.toolSources, ...courseDetails] };
     const alreadyValid = await finalizeSynthesis(input, specialists, known);
+    assert.ok("sourceRecovery" in alreadyValid);
     assert.equal(alreadyValid.sourceRecovery.status, "unchanged");
     for (const foreign of [
       courseDetails[1].replace("13019866", "99999999"),
@@ -470,6 +476,7 @@ Deno.test("new synthesis journals its completed original before validating and r
   try {
     const result = await synthesize(input, agents(), { ...meter(d.db), checkpoint: async value => { checkpoints.push(value); } });
     assert.ok(result);
+    assert.ok("sourceRecovery" in result);
     assert.equal(calls, 1); assert.equal(result.sourceRecovery.status, "recovered");
     const beforeValidation = checkpoints.find(c => c.synthesisDraft && !c.report_row);
     assert.equal(beforeValidation.synthesisDraft.text, freshText);
