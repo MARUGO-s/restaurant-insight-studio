@@ -1180,3 +1180,31 @@ Deno.test("a continuation never buys another generation when the metered model d
     assert.ok(finish.args.p_error);
   });
 });
+
+Deno.test("only completed search receipts survive intermediate polls of the same paid response", async () => {
+  const url = "https://search.example.org/independent";
+  for (const mode of ["completed", "failed", "wrong-cost", "wrong-response"]) {
+    const d = fakeDatabase();
+    let calls = 0;
+    await withProvider(async () => {
+      calls++;
+      if (calls === 1) return providerResponse("queued");
+      if (calls === 2) return Response.json({ id: responseId, status: "in_progress", output: [
+        { type: "web_search_call", status: mode === "failed" ? "failed" : "completed", action: { type: "open_page", url } },
+      ] });
+      const report = withIntegrityReviews(qualityReport(), [market, gourmet, social]);
+      report.claimReviews[1].sources = [url];
+      return providerSegment(responseId, "completed", JSON.stringify({ critique: "確認範囲を明示", report }));
+    }, async () => {
+      await d.execute(1); await d.execute(1);
+      if (mode === "wrong-cost") d.saved.backgroundEvidence.costId = "other";
+      if (mode === "wrong-response") d.saved.backgroundEvidence.responseId = "other";
+      await d.execute(1);
+      const finish = d.calls.filter(c => c.name === "restaurant_insight_finish_job").at(-1)!.args;
+      assert.equal(finish.p_error === null, mode === "completed");
+      assert.equal(d.saved.synthesisDraft.toolSources.includes(url), mode === "completed");
+      assert.equal(d.costs.length, 1);
+      assert.equal(calls, 3);
+    });
+  }
+});

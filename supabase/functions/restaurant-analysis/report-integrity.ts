@@ -10,9 +10,10 @@ const nonempty = (value: unknown): value is string => typeof value === "string" 
 const object = (value: unknown): value is Record<string, any> => !!value && typeof value === "object" && !Array.isArray(value);
 
 export function validateReportIntegrity(report: Record<string, any>, agents: ReviewAgent[], validSources: SourceCheck,
-  maskedOriginals: ReadonlyMap<number, string> = new Map()) {
+  maskedOriginals: ReadonlyMap<number, string> = new Map(), quoteRefs: ReadonlyMap<number, string> = new Map(),
+  canonicalSource: (url: string) => string = url => url) {
   const reviews = report.claimReviews;
-  const seen = new Set<string>();
+  const seen = new Map<string, { decision: string; refs: Set<string>; evidence: Set<string> }>();
   if (!Array.isArray(reviews)) throw new Error("claimReviews: 専門調査の主張審査が必要です");
   const issues: string[] = [];
   for (const [index, review] of reviews.entries()) {
@@ -27,11 +28,25 @@ export function validateReportIntegrity(report: Record<string, any>, agents: Rev
     else if (agent && !agent.text.includes(original)) issues.push(`${path}.claim: 指定担当の原文に連続する逐語引用がありません（安全な太字復元も不成立）`);
     if (!["supported", "conditional", "unverified", "rejected"].includes(review.decision)) issues.push(`${path}.decision: supported/conditional/unverified/rejectedを指定してください`);
     if (!nonempty(review.reason)) issues.push(`${path}.reason: 支持・反証と採否の理由が必要です`);
-    if (!validSources(review.sources)) issues.push(`${path}.sources: 取得済みの追跡可能なURL配列が必要です`);
+    const traced = validSources(review.sources);
+    if (!traced) issues.push(`${path}.sources: 取得済みの追跡可能なURL配列が必要です`);
     else if (["supported", "conditional"].includes(review.decision) && !review.sources.length) issues.push(`${path}.sources: supported/conditionalには根拠URLが必要です`);
+    // Separate listings can repeat one sentence. Require a different pinned
+    // occurrence AND a different nonempty set of evidence for every row.
     const key = JSON.stringify([review.agentId, original]);
-    if (seen.has(key)) issues.push(`${path}.claim: 同じ担当・逐語引用の審査が重複しています`);
-    seen.add(key);
+    const ref = maskedOriginals.has(index) ? "" : quoteRefs.get(index) ?? "";
+    const evidence = /^Q[1-9]\d*$/.test(ref) && traced && review.sources.length
+      ? JSON.stringify([...new Set<string>(review.sources.map(canonicalSource))].sort()) : "";
+    const previous = seen.get(key);
+    if (!previous) {
+      seen.set(key, { decision: review.decision, refs: new Set([ref]), evidence: new Set([evidence]) });
+    } else if (!evidence || previous.evidence.has("") || previous.evidence.has(evidence)
+      || previous.refs.has(ref) || previous.decision !== review.decision) {
+      issues.push(`${path}.claim: 同じ担当・逐語引用の審査が重複しています`);
+    } else {
+      previous.refs.add(ref);
+      previous.evidence.add(evidence);
+    }
   }
   for (const agent of agents) {
     if (agent.text.trim() && !reviews.some(r => object(r) && r.agentId === agent.id)) {

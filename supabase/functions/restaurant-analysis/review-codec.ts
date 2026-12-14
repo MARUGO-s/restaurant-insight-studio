@@ -98,9 +98,12 @@ export function reviewIndexHash(agents: Note[], extended = false) {
 }
 
 export async function expandReviews(report: Record<string, unknown>, agents: Note[], pin: unknown) {
+  // Only a pinned Q tuple identifies a server-issued occurrence. Keep the
+  // witness separate from any fields supplied in legacy review objects.
+  const quoteRefs = new Map<number, string>();
   const claims = report.claimReviews, items = report.productReviews;
   const hasTuples = (rows: unknown) => Array.isArray(rows) && rows.some(Array.isArray);
-  if (!hasTuples(claims) && !hasTuples(items)) return;
+  if (!hasTuples(claims) && !hasTuples(items)) return quoteRefs;
   const mismatch = () => new Error("引用と商品台帳を生成時の原文と照合できませんでした。");
   if (typeof pin !== "string" || !/^[a-f0-9]{64}$/.test(pin)) throw mismatch();
   let index = reviewIndex(agents, true);
@@ -116,6 +119,7 @@ export async function expandReviews(report: Record<string, unknown>, agents: Not
       : Array.isArray(ref) && ref.length === 2 && ref.every(x => typeof x === "string")
       ? { agentId: ref[0], claim: ref[1] } : undefined;
     if (row.length !== 4 || !quote) throw new Error("claimReviews[" + i + "]: 原文IDまたは逐語引用が不正です。");
+    if (typeof ref === "string") quoteRefs.set(i, ref);
     return { ...quote, decision, reason, sources };
   });
   if (Array.isArray(items)) report.productReviews = items.map((row, i) => {
@@ -132,4 +136,5 @@ export async function expandReviews(report: Record<string, unknown>, agents: Not
     const corrected = Object.fromEntries(fields.map(k => [k, Object.hasOwn(patch, k) ? patch[k] : matches[0][k]]));
     return { ...review, corrected };
   });
+  return quoteRefs;
 }
