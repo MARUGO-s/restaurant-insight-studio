@@ -1,5 +1,6 @@
 import { createClient } from "npm:@supabase/supabase-js@2.116.0";
 import { type Baseline, type ResearchPlan, type ReuseInfo, type SocialScope, researchKey, socialMatch, planSocialResearch, deltaInstructions, parseDelta, mergeDelta, reuseInfo, updateSummary } from "./social-reuse.ts";
+import { SAVED_PROVIDER, SAVED_LABELS, type SavedReceipt, readSavedResearch, combineSavedResearch, savedResearchInstructions, annotateSavedResearch } from "./saved-research.ts";
 import { recoverUnreadCoverageLinks } from "./source-recovery.ts";
 import { checkOfficialStore, separateSupplementarySources } from "./supplementary-sources.ts";
 import { validateReportIntegrity } from "./report-integrity.ts";
@@ -20,7 +21,7 @@ declare const EdgeRuntime: { waitUntil(promise: Promise<unknown>): void };
 
 type SiteTarget = { id: string; name: string; url: string };
 type MenuItem = { id: string; name: string; price: string; conditions: string; source: string; site: string };
-type Agent = { toolSources?: string[]; directPages?: DirectPage[]; menuInventory?: MenuItem[]; reuse?: ReuseInfo; researchUpdates?: ReuseInfo[]; id: string; provider: string; status: "done" | "partial" | "error"; text: string; sources: string[]; error?: string };
+type Agent = { savedResearch?: SavedReceipt[]; toolSources?: string[]; directPages?: DirectPage[]; menuInventory?: MenuItem[]; reuse?: ReuseInfo; researchUpdates?: ReuseInfo[]; id: string; provider: string; status: "done" | "partial" | "error"; text: string; sources: string[]; error?: string };
 const SITE_NAMES = new Map([
   ["tabelog", "食べログ"], ["google_maps", "Google マップ"], ["hotpepper", "ホットペッパーグルメ"],
   ["gurunavi", "ぐるなび"], ["retty", "Retty"], ["ikyu", "一休.comレストラン"], ["ozmall", "OZmall"], ["hitosara", "ヒトサラ"],
@@ -179,6 +180,8 @@ async function maskedClaimOriginals(report: Record<string, any>, agents: Agent[]
   return originals;
 }
 function agentSourceUrls(agent: Agent): string[] {
+  // The worker isolates archived post permalinks from current tool receipts.
+  if (agent.provider === SAVED_PROVIDER && agent.savedResearch) return sourceUrls("", agent.sources);
   // `sources` in older jobs includes generated prose; even two models copying
   // a link does not prove retrieval. Accept only independent server records.
   const pages = agent.directPages?.filter(p => p.status === "retrieved" && p.text?.trim() && p.retrievedAt) ?? [];
@@ -638,10 +641,11 @@ async function diagnoseGemini(db: any, userId: string): Promise<GeminiDiagnosis>
       ...(error instanceof ProviderRequestError ? { diagnostics: error.diagnostics, costId: error.costId } : {}) };
   }
 }
-function requireResearchProviders(agents: Agent[]) {
-  if (agents.some((agent) => agent.id === "merge" || agent.id.startsWith("merge-source-"))) return;
-  const required = [{ id: "market", provider: /^OpenAI(?: · GPT-6\.1 Terra)?$/ }, { id: "gourmet", provider: /^Google Gemini$/ }, { id: "social", provider: /^xAI Grok$/ }];
+function requireResearchProviders(agents: Agent[], saved = false) {
+  if (!saved && agents.some((agent) => agent.id === "merge" || agent.id.startsWith("merge-source-"))) return;
+  const required = [{ id: "market", provider: /^OpenAI(?: · GPT-6\.1 Terra)?$/ }, { id: "gourmet", provider: /^Google Gemini$/ }, { id: "social", provider: saved ? /^Grok Bot（保存資料）$/ : /^xAI Grok$/ }];
   if (agents.length !== 3 || required.some(({ id, provider }) => !agents.some(agent => agent.id === id && agent.status === "done" && provider.test(agent.provider)))) {
+    if (saved) throw new Error("市場・グルメ媒体の調査と保存資料の照合が完了していません。");
     throw new Error("OpenAI・Gemini・Grokの3社すべての専門調査が完了していないため統合できません。未完了の調査を再開してください。");
   }
 }
@@ -684,7 +688,7 @@ async function loadSocialBaseline(db: any, run: any, scope: SocialScope, pin?: {
       .select("id,user_id,status,input,started_at,report_deleted_at").eq("id", report.run_id).eq("user_id", run.user_id).maybeSingle();
     if (runError) throw runError;
     if (!prior || prior.id !== report.run_id || prior.user_id !== run.user_id || prior.status !== "done"
-      || prior.report_deleted_at || !socialMatch(run.input, prior.input)) continue;
+      || prior.report_deleted_at || prior.input?.socialMode === "saved" || !socialMatch(run.input, prior.input)) continue;
     const { data: jobs, error: jobError } = await db.from("restaurant_insight_jobs").select("job_key,status,output").eq("run_id", prior.id).in("job_key", [scope, "market"]);
     if (jobError) throw jobError;
     const saved = jobs?.find((j: any) => j.job_key === scope && j.status === "done" && j.output?.status === "done");
@@ -1054,6 +1058,8 @@ function buildSynthesisPrompt(input: any, agents: Agent[], repairFeedback = "", 
   const index = sourceIndex(agents, pages);
   const known = new Map(index.map((url, i) => [url, `SRC${i + 1}`]));
   const ledger = Object.fromEntries([...known].map(([url, id]) => [id, url]));
+  const saved = input.socialMode === "saved" ? agents.find(a => a.id === "social") : undefined;
+  const archived = saved?.sources.flatMap(url => known.get(url) ?? []) ?? [];
   const targets = selectedSites.map((site: SiteTarget) => ({ ...site, url: known.get(site.url) ?? site.url }));
   const ctx = contextFor(storeName, storeUrl, groupName, targets, input.researchFocus, input.referencePrompt);
   const { notes } = reviewIndex(agents, extendedQuotes);
@@ -1076,13 +1082,14 @@ function buildSynthesisPrompt(input: any, agents: Agent[], repairFeedback = "", 
   const focusRequirements = normalizeResearchFocus(input.researchFocus) ? "\n【重点事項への回答】detailSectionsにid=focus・見出し『重点調査への回答』という章を設け、事前指示の各観点について調べたこと・結論・根拠と反証・未確認事項・次の対応を本文と比較表で示す。通常の総合分析の章を省略せず、関連する課題と実行計画にも重点事項を反映する。調査できなかった希望は理由と追加確認先を示し、回答したように補完しない。" : "";
   return `あなたは専門調査を反証・検証してから統合する編集担当です。専門調査を検証し、経営者・店長・掲載担当が実行に移せる日本語の総合分析レポートを執筆してください。
 【サーバーが確認した調査工程】
-${JSON.stringify({ policy: "all_three_providers_required_no_substitution", agents: runtimeAgents })}
+${saved ? JSON.stringify({ policy: "saved_social_no_xai", agents: runtimeAgents }) + "\n" +
+  savedResearchInstructions(saved.savedResearch ?? [], archived) : `${JSON.stringify({ policy: "all_three_providers_required_no_substitution", agents: runtimeAgents })}
 この実行情報は調査本文から推測した値ではなく、サーバーが管理する担当・実際のプロバイダー・API工程の状態です。サーバーはOpenAI・Google Gemini・xAI Grokの3社すべてがstatus=doneになった場合だけ統合を開始し、別プロバイダーへの代替は行いません。担当の実行状態や代替の有無はこの情報に基づき記述し、「工程完了状態が示されていない」「代替切替が不明」と推測しないでください。
-status=doneはAPI工程の正常完了を意味し、すべてのページ・写真・口コミを取得できたことや、調査本文の全主張が検証済みであることを意味しません。個別ページの取得範囲・検索断片のみの情報・未確認の主張は、専門調査の根拠と統合時の検証から別に判断し、researchCoverageやlimitationsに記載してください。
+status=doneはAPI工程の正常完了を意味し、すべてのページ・写真・口コミを取得できたことや、調査本文の全主張が検証済みであることを意味しません。個別ページの取得範囲・検索断片のみの情報・未確認の主張は、専門調査の根拠と統合時の検証から別に判断し、researchCoverageやlimitationsに記載してください。`}
 【検証】Web検索で主要な矛盾、根拠の弱さ、日付や母数の違い、別店舗情報、反例を点検する。同一資料の転載を独立した証拠としない。確認事実・推測・提案・未確認を区別し、重要な主張の近くに出典名と確認日を示し、URLは対応するsourcesに集める。未選択媒体は監査済みとしない。URLの取得失敗・短縮リンクの解決失敗・検索ツール側の制限はresearchCoverageとlimitationsへ記載し、店舗の掲載不備や経営課題だと解釈しない。未確認URLだけを根拠にseverity=highやP0を付けない。API工程の完了と個別ページの取得範囲を区別する。調査失敗した担当の情報を取得できたように補完しない。一部取得の担当は調査が途中終了した事実と読めた範囲を明記し、完了扱いにしない。特に市場調査またはグルメ媒体調査が一部取得の場合、その制約を冒頭と該当章に示す。欠けた論拠や途切れた結論を推測で補完しない。代替プロバイダーの利用がある場合も調査体制に明記する。公開ページ上の確認と実際の店舗運用の確認を混同しない。売上・予約実績・原価・業者のアクセス資料など非公開データは与えられていない。未取得を0件とせず、効果やROIを創作しない。
 【読みやすさと深さ】冒頭の結論は短くし、その後に十分な説明と証拠を持つ本文を付ける。本文は根拠がある場合に全体6,000〜10,000字程度を目安とする。これは字数を埋める指示ではない。根拠が少ない場合は制約と調査範囲を明確にし、各章では新たな事実・根拠・検討を優先し、他章で説明済みの内容は章名や商品idで参照する。表と本文で同じ説明を繰り返さず、表は比較値、本文は解釈・反例・判断に使う。課題ごとに「現在の表示・体験」「なぜ問題か」「他の解釈・反証」「具体的な変更」「現場確認」「優先する理由」を説明する。課題一覧だけで終えず、確認できたコース・価格・条件・レビュー例・比較店の具体例を本文に残す。
 【結論の精査】最初に主要な判断を最低3点（根拠が少なければ確認課題）選び、critiqueへ「主張→採用/条件付き採用/保留/見送り→支持証拠→反証・別解釈→採否の理由→追加確認」を記録する。業者提案や現場資料は未提供なので、提案を読んだように判断しない。P0は予約可否や実際の来店条件に重大な誤認を生む確認済みの問題、P1は確認後すぐ改善できるもの、P2は検証が必要な仮説・中長期施策。課題の深刻さと根拠の確かさを分ける。引用した表示が確認できても、その表示が売上不振を引き起こしたとは断定しない。
-【具体情報の保持】専門調査に列挙されたコース・価格・利用条件、競合・系列店舗の比較は、取得済みの具体情報を本文の表へ残す。商品台帳がある場合はサーバーが全件の原文と審査後の別表を保持するため、各プランをid・商品名で参照し、高価格帯・貸切を含む選び分けと改善判断を説明する。商品名・条件をまとめ直して差異を失わない。特に高価格帯・貸切・系列店の固有名を一般論へ圧縮して省略しない。掲載総数と実読件数は区別する。X担当が専用検索で取得した投稿を、独立Web検証の403だけを理由に「X調査未取得」と扱わない。「専用X検索で取得／独立再確認は不可」と区別する。空のリンク([]())や存在しない出典を作らない。
+【具体情報の保持】専門調査に列挙されたコース・価格・利用条件、競合・系列店舗の比較は、取得済みの具体情報を本文の表へ残す。商品台帳がある場合はサーバーが全件の原文と審査後の別表を保持するため、各プランをid・商品名で参照し、高価格帯・貸切を含む選び分けと改善判断を説明する。商品名・条件をまとめ直して差異を失わない。特に高価格帯・貸切・系列店の固有名を一般論へ圧縮して省略しない。掲載総数と実読件数は区別する。${saved ? "" : "X担当が専用検索で取得した投稿を、独立Web検証の403だけを理由に「X調査未取得」と扱わない。「専用X検索で取得／独立再確認は不可」と区別する。"}空のリンク([]())や存在しない出典を作らない。
 【本文の章】detailSectionsに次のテーマを中心に次の10章を必ず組み立てる。必要に応じて媒体別や重点調査の章を追加する。
 (1) id=scope: 調査範囲・取得状況と情報の限界
 (2) id=positioning: 店舗の現状・強み・利用場面と訴求方針
@@ -1096,7 +1103,7 @@ status=doneはAPI工程の正常完了を意味し、すべてのページ・写
 (10) id=measurement: 30日間の計画と観測する指標。
 各章のbodyは数段落で理由と具体例を説明する。比較や対応関係はcolumns/rowsの表を併用し、通常3〜6列とする。表は本文の説明を補い、事実の欠落を埋めない。未確認のセルは「未確認」。PR例・コース名の整理例・写真の目的・口コミ返信例は現状の事実に基づき、提案だと明示する。KPIは測定方法・必要データ・比較期間を提案し、未提供の基準値や目標改善率を捏造しない。
 【必須の対応表】対象ID一覧（idを推測せず、この値をそのまま使う）: ${JSON.stringify([{ targetId: "official", site: "公式サイト" }, { targetId: "market", site: "商圏・競合" }, { targetId: "social", site: "X・SNS" }, ...selectedSites.map((site: SiteTarget) => ({ targetId: site.id, site: site.name }))])}
-researchCoverageは公式(official)、商圏・競合(market)、X(social)、指定された各グルメサイトのidをtargetIdとして各1行ずつ記録する。siteは読める日本語名。statusはverified（記した範囲を出典で確認）/partial（一部取得・断片のみ）/unavailable（取得できず）のいずれか。API工程が成功しても個別ページまで確認した意味にはならない。scopeには何をどの方法でどこまで読めたか、母数・期間（不明は不明）を、limitationには未確認箇所と判断できない内容を書く。「すべて確認」等の曖昧な範囲表現は禁止。専用X検索の成功とWebでの再確認失敗を分ける。
+researchCoverageは公式(official)、商圏・競合(market)、X(social)、指定された各グルメサイトのidをtargetIdとして各1行ずつ記録する。siteは読める日本語名。statusはverified（記した範囲を出典で確認）/partial（一部取得・断片のみ）/unavailable（取得できず）のいずれか。API工程が成功しても個別ページまで確認した意味にはならない。scopeには何をどの方法でどこまで読めたか、母数・期間（不明は不明）を、limitationには未確認箇所と判断できない内容を書く。「すべて確認」等の曖昧な範囲表現は禁止。${saved ? "" : "専用X検索の成功とWebでの再確認失敗を分ける。"}
 keyFindingsにはF1等の一意id、confidence（confirmed=表示・事実を出典で確認 / inferred=根拠からの仮説 / unverified=未確認）、impact（誰のどんな判断に影響しうるか）、counterpoint（反例・別解釈）、verification（現場で確かめる内容・方法）を必須とする。confirmedでも事業効果の因果が証明された意味ではない。
 actionPlanはfindingIdsで課題と結び、owner（担当役割案）、steps（実行手順）、deliverable（作成・修正する具体物）、verification（完了と判断する確認方法）、metric（測定式・データ取得場所・期間）を必須とする。baselineは未提供なら「未取得。○○から取得」とし、targetは根拠のない改善率を避け「初週に基準値を取得後に設定」や検証可能な実施条件を書く。課題はすべて実行または確認施策に対応させる。情報が乏しければ確認事項1件と確認計画を記載し、空配列で完成させない。
 上記10章のidを必ず含める。情報がない章も欠落させず、調査範囲・未確認の理由・次に確認する方法を明記する。columns/rowsで掲載監査、取得済み全コース、競合比較、実施・測定計画を整理する。sourcesには下の出典URL台帳または今回のWeb検索で実際に取得した出典だけを使う。取得に失敗した個別口コミや再確認用URLはsourcesに入れず、失敗した経緯をlimitationへ書く。トップページの口コミ抜粋だけを読んだ場合、その取得済みトップページを出典とし、未読の個別口コミURLで置き換えない。未取得の媒体行はsources=[]でよく、scopeとlimitationに取得方法・制約を記す。URL・投稿日・確認日の推測や架空の例示URLは書かない。
@@ -1283,6 +1290,12 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
     const known = new Map(index.map((url, i) => [url, "SRC" + (i + 1)]));
     restoredSourceQuotes = restoreSourceQuotes(report, agents, index, text => evidenceText(text, known));
   }
+  const saved = input.socialMode === "saved" ? agents.find(a => a.id === "social") : undefined;
+  if (saved?.savedResearch) {
+    const current = new Set([...sourceIndex(agents.filter(a => a !== saved), prepared), ...integrated.toolSources].map(canonicalSource));
+    const historical = new Set(saved.sources.map(canonicalSource).filter(url => !current.has(url)));
+    annotateSavedResearch(report, saved.savedResearch, url => typeof url === "string" && historical.has(canonicalSource(url)));
+  }
   const observedSources = sourceUrls("", [...index, ...integrated.toolSources]);
   const observed = new Set(observedSources.map(canonicalSource));
   const cited = sourceUrls(critique, reportSourceUrls(report));
@@ -1408,6 +1421,7 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   // Derive provenance from the metered response, never from generated report text.
   const model = integrated.model ?? input.synthesisModel;
   if (model) qualityGate.model = model;
+  if (saved?.savedResearch) qualityGate.savedResearch = { mode: "saved", references: saved.savedResearch, freshXSearch: false };
   if (references.length) qualityGate.referenceChecks = { version: 1, additionalGenerations: 0,
     pages: references.filter(p => observedSources.includes(p.url)).map(p => p.kind === "prior_review" ? p :
       { url: p.url, kind: p.kind, retrievedAt: p.retrievedAt, title: p.title }) };
@@ -1692,7 +1706,7 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
 }
 
 async function synthesize(input: any, agents: Agent[], meter: MeterContext, repairFeedback = "", savedOutput: any = {}) {
-  requireResearchProviders(agents);
+  requireResearchProviders(agents, input.socialMode === "saved");
   savedOutput = { ...savedOutput };
   const useBackground = Boolean(meter.jobId);
   let integrated = useBackground ? await backgroundSynthesis(input, agents, meter, repairFeedback, savedOutput) : await savedSynthesis(meter, savedOutput);
@@ -2029,15 +2043,18 @@ async function queueAnalysis(db: any, userId: string, input: any) {
   if (!storeName || !["http:", "https:"].includes(parsed.protocol)) throw new Error("店舗名とhttp(s)のURLを入力してください");
   const selectedSites = normalizeSites(input.selectedSites);
   const researchFocus = normalizeResearchFocus(input.researchFocus);
-  const synthesisModel = normalizeSynthesisModel(input.synthesisModel);
+  const synthesisModel = normalizeSynthesisModel(input.synthesisModel === undefined ? "gpt-6.2-sol" : input.synthesisModel);
+  const socialMode = input.socialMode === undefined ? "saved" : input.socialMode;
+  if (socialMode !== "saved" && socialMode !== "paid") throw new Error("X調査の選択を確認してください。");
   const references = await loadReferenceFilesForRun(db, selectedSites.map((site) => site.id));
-  if (!env("OPENAI_API_KEY") || !env("GEMINI_API_KEY") || !env("XAI_API_KEY")) throw new Error("OpenAI・Gemini・xAIの3社のAPIキーを設定してください");
+  if (!env("OPENAI_API_KEY") || !env("GEMINI_API_KEY")) throw new Error("OpenAI・GeminiのAPIキーを設定してください");
+  if (socialMode === "paid" && !env("XAI_API_KEY")) throw new Error("有料X調査にはxAIのAPIキーが必要です");
   const cutoff = new Date(Date.now() - 60 * 60_000).toISOString();
   const { count, error: countError } = await db.from("restaurant_insight_runs").select("id", { count: "exact", head: true }).eq("user_id", userId).gte("started_at", cutoff);
   if (countError) throw countError;
   if ((count ?? 0) >= 10) throw new Error("分析は1時間あたり10回までです。時間をおいてからお試しください。");
   // Queue creation is a transaction: no run can be left without its jobs.
-  return await rpc(db, "restaurant_insight_queue_run", { p_user_id: userId, p_input: { storeName, storeUrl, groupName, selectedSites, synthesisModel, ...(researchFocus ? { researchFocus } : {}), ...references } });
+  return await rpc(db, "restaurant_insight_queue_run", { p_user_id: userId, p_input: { storeName, storeUrl, groupName, selectedSites, synthesisModel, socialMode, ...(researchFocus ? { researchFocus } : {}), ...references } });
 }
 // Present one reason per category. Keep the complete diagnostics on the private
 // job checkpoint for inspection, including the original review indices.
@@ -2071,10 +2088,13 @@ async function getRunStatus(db: any, userId: string, runId: string) {
     && synthesis.output?.sourceRecovery?.status === "needs_review" && typeof revision === "string" && !!revision.trim()
     && jobs.filter((j: any) => j.job_key !== "synthesis" && j.status === "done").length === 4;
   const progress = { canRegenerateSynthesis: false, synthesisRevision: null as string | null, startedAt: run.started_at, deadlineAt: run.deadline_at,
+    socialMode: run.input?.mode === "merge" ? undefined : run.input?.socialMode,
     synthesisModel: run.input?.mode === "merge" ? undefined : synthesisModelId(run.input?.synthesisModel),
     researchFocus: normalizeResearchFocus(run.input?.researchFocus), jobs: (jobs ?? []).map((j: any) => {
       const continuation = j.job_key === "synthesis" && !j.output?.regenerationId ? synthesisContinuation(j.output) : null;
-      return { key: j.job_key, label: JOB_LABELS[j.job_key],
+      const savedLabel = run.input?.socialMode === "saved" && SAVED_LABELS[j.job_key as SocialScope];
+      return { key: j.job_key, label: savedLabel || JOB_LABELS[j.job_key],
+        ...(savedLabel && j.output?.savedResearch?.[0]?.note ? { note: j.output.savedResearch[0].note } : {}),
         status: j.job_key === "synthesis" && j.status === "pending" && (j.output?.backgroundSynthesisPending === true || continuation) ? "running" : j.status,
         attempts: j.attempts, maxAttempts: j.max_attempts, error: reviewStatusMessage(j.error_message),
         ...(continuation ? { continuationCount: continuation.count } : {}),
@@ -2176,19 +2196,34 @@ async function executeJob(db: any, job: any, run: any) {
         await rpc(db, "restaurant_insight_dispatch_jobs");
         return;
       }
-    } else if (job.job_key.startsWith("social_")) {
-      output = await socialResearch(db, run, job, prompts.social + (job.output?.responseStatus === "completed" ? "" : previous), meter(job.job_key));
+    } else if (job.job_key === "social_recent" || job.job_key === "social_history") {
+      // No provider calls, metering, fallback or retries of paid searches without explicit consent.
+      if (run.input.socialMode === "paid") {
+        output = await socialResearch(db, run, job, prompts.social + (job.output?.responseStatus === "completed" ? "" : previous), meter(job.job_key));
+      } else {
+        output = job.output?.researchComplete && job.output.provider === SAVED_PROVIDER
+          && job.output.savedResearch?.[0]?.kind === job.job_key
+          ? job.output : await readSavedResearch(db, run, job.job_key);
+      }
     } else if (job.job_key === "synthesis") {
       const { data: rows, error } = await db.from("restaurant_insight_jobs").select("job_key,status,output").eq("run_id", run.id).neq("job_key", "synthesis");
       if (error) throw error;
       if (rows?.length !== 4 || rows.some((j: any) => j.status !== "done")) throw new Error("専門調査の完了を確認できません");
       const get = (key: string) => rows.find((j: any) => j.job_key === key)!.output as Agent;
       const recent = get("social_recent"), history = get("social_history");
-      const updates = [recent.reuse, history.reuse].filter((value): value is ReuseInfo => !!value);
-      const socialSources = sourceUrls("", [...agentSourceUrls(recent), ...agentSourceUrls(history)]);
-      const social: Agent = { toolSources: socialSources, id: "social", provider: "xAI Grok", status: "done", researchUpdates: updates,
-        text: `調査の更新履歴\n${updates.map((value, index) => updateSummary(value, index === 0 ? "最近の体験" : "過去の体験")).join("\n")}\n保存済み記録と今回の差分を合わせて検討する。古い体験を今回取得した声や現在の運用と断定しない。前回の反例を落とさず、更新情報と矛盾すれば時点・制約を示す。\n## 最近の体験\n${recent.text}\n\n## 過去の体験・発信との比較\n${history.text}`, sources: socialSources };
-      output = await synthesize(run.input, [get("market"), get("gourmet"), social], meter("fact_check_synthesis"), job.output?.regenerationFeedback ?? job.error_message ?? "", job.output);
+      // Never relabel old completed API jobs when recovering their pinned draft.
+      const saved = run.input.socialMode === "saved" || (run.input.socialMode === undefined && recent.provider === SAVED_PROVIDER);
+      let social: Agent;
+      if (saved) {
+        social = combineSavedResearch(recent, history);
+      } else {
+        if (recent.provider !== "xAI Grok" || history.provider !== "xAI Grok") throw new Error("X調査の担当を確認できません。");
+        const updates = [recent.reuse, history.reuse].filter((value): value is ReuseInfo => !!value);
+        const socialSources = sourceUrls("", [...agentSourceUrls(recent), ...agentSourceUrls(history)]);
+        social = { toolSources: socialSources, id: "social", provider: "xAI Grok", status: "done", researchUpdates: updates,
+          text: `調査の更新履歴\n${updates.map((value, index) => updateSummary(value, index === 0 ? "最近の体験" : "過去の体験")).join("\n")}\n保存済み記録と今回の差分を合わせて検討する。古い体験を今回取得した声や現在の運用と断定しない。前回の反例を落とさず、更新情報と矛盾すれば時点・制約を示す。\n## 最近の体験\n${recent.text}\n\n## 過去の体験・発信との比較\n${history.text}`, sources: socialSources };
+      }
+      output = await synthesize(saved ? { ...run.input, socialMode: "saved" } : run.input, [get("market"), get("gourmet"), social], meter("fact_check_synthesis"), job.output?.regenerationFeedback ?? job.error_message ?? "", job.output);
       if (output === null) {
         const deferred = await rpc(db, "restaurant_insight_defer_synthesis", { p_job_id: job.id, p_lease_token: job.lease_token });
         if (deferred === false) throw new Error("次回の統合応答確認を予約できませんでした。");
@@ -2376,6 +2411,7 @@ export async function handleApi(req: Request) {
       const { data: run, error } = await db.from("restaurant_insight_runs").select("id,started_at,input").eq("user_id", userId).eq("status", "running").order("started_at", { ascending: false }).limit(1).maybeSingle();
       if (error) throw error;
       return json({ run: run ? { runId: run.id, startedAt: run.started_at, storeName: run.input?.storeName ?? "店舗分析",
+        socialMode: run.input?.mode === "merge" ? undefined : run.input?.socialMode,
         synthesisModel: run.input?.mode === "merge" ? undefined : synthesisModelId(run.input?.synthesisModel), researchFocus: normalizeResearchFocus(run.input?.researchFocus), kind: run.input?.mode === "merge" ? "merge" : "analyze" } : null });
     }
     if (input.action === "list") {

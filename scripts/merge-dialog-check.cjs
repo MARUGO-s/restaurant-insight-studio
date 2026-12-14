@@ -106,7 +106,10 @@ const appSource = fs.readFileSync(path.join(process.cwd(), "src/App.tsx"), "utf8
 assert.ok(appSource.includes("新しいレポートの統合には OpenAI gpt-6.3-astra を使います。"));
 assert.match(appSource, /const SYNTHESIS_MODELS = \[\s*\{ id: "gpt-6\.3-astra"/);
 assert.ok(appSource.includes('name="synthesisModel"'));
-assert.ok(appSource.includes('useState<SynthesisModel>(SYNTHESIS_MODELS[0].id)'));
+assert.ok(appSource.includes('const DEFAULT_SYNTHESIS_MODEL: SynthesisModel = "gpt-6.2-sol"'));
+assert.ok(appSource.includes('useState<SynthesisModel>(DEFAULT_SYNTHESIS_MODEL)'));
+assert.ok(appSource.includes('useState<SocialMode>("saved")'));
+assert.doesNotMatch(appSource.split('async function startMerge()')[1].split('async function retryAnalysisRun()')[0], /socialMode|synthesisModel/);
 assert.match(appSource, /setMergeOpen\(true\)/);
 assert.doesNotMatch(appSource, /getElementById\("merge-panel"\)/);
 assert.doesNotMatch(appSource, /scrollIntoView/);

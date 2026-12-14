@@ -12,7 +12,7 @@ import { LoginForm } from "./LoginForm";
 import { MergeDialog, mergeSelectionError, type MergeReport } from "./MergeDialog";
 import { clearRememberedLogin, loadRememberedLogin, offerBrowserPasswordSave, rememberedLoginMatches, saveRememberedLogin } from "./lib/remembered-login";
 import { invoke } from "./lib/api";
-import { IntegratedReport, TextPanel, SourceLinks, SpecialistResearch, recordedLinks } from "./ReportView";
+import { IntegratedReport, TextPanel, SourceLinks, SpecialistResearch, recordedLinks, isSavedSocial } from "./ReportView";
 import { lineageSessionId, OwnerReportLineage } from "./OwnerReportLineage";
 import { ReportShareControls } from "./ReportShareControls";
 import { TrashPage, TrashIcon, DeleteReportDialog, reportDate } from "./ReportTrash";
@@ -34,7 +34,7 @@ type DirectPageReceipt = {
   reason?: string;
   truncated?: boolean;
 };
-type Agent = { toolSources?: string[]; id: string; provider: string; status: "done" | "partial" | "error"; text: string; sources: string[]; error?: string; directPages?: DirectPageReceipt[] };
+type Agent = { savedResearch?: { note: string }[]; toolSources?: string[]; id: string; provider: string; status: "done" | "partial" | "error"; text: string; sources: string[]; error?: string; directPages?: DirectPageReceipt[] };
 type Followup = { question: string; answer: string; sources: string[]; at: string };
 type SiteTarget = { id: string; name: string; url: string };
 const SYNTHESIS_MODELS = [
@@ -43,12 +43,14 @@ const SYNTHESIS_MODELS = [
   { id: "gpt-6.1-terra", name: "Terra", version: "GPT-6.1", input: 1, output: 5 },
 ] as const;
 type SynthesisModel = typeof SYNTHESIS_MODELS[number]["id"];
+const DEFAULT_SYNTHESIS_MODEL: SynthesisModel = "gpt-6.2-sol";
+type SocialMode = "saved" | "paid";
 const synthesisOption = (value: unknown) => SYNTHESIS_MODELS.find(option => option.id === value);
 
 function SynthesisPicker({ value, disabled, onChange }: {
   value: SynthesisModel; disabled: boolean; onChange: (model: SynthesisModel) => void;
 }) {
-  const current = synthesisOption(value) ?? SYNTHESIS_MODELS[0];
+  const current = synthesisOption(value) ?? synthesisOption(DEFAULT_SYNTHESIS_MODEL)!;
   return <fieldset className="synthesis-picker" disabled={disabled} aria-describedby="synthesis-price">
     <legend>反証・総合レポートのAI</legend>
     <div className="synthesis-options">
@@ -102,9 +104,9 @@ type Page = "analysis" | "costs" | "trash" | "references";
 type TrashResult = { reports: Report[]; nextCursor?: string | null; total?: number };
 type ReportAction = "trash_report" | "restore_report" | "delete_report";
 type ReportState = { state: "active" | "trashed" | "deleted" | "missing"; report?: Report };
-type AnalysisJob = { key: string; status: "pending" | "running" | "done" | "failed"; attempts: number; maxAttempts: number; label: string; error?: string; directPages?: DirectPageReceipt[]; continuationCount?: number };
-type RunState = { status: "cancelled" | "running" | "done" | "failed" | "trashed" | "deleted"; progressStage: string; startedAt?: string; deadlineAt?: string; researchFocus?: string; synthesisModel?: SynthesisModel; jobs?: AnalysisJob[]; report?: Report; error?: string; canRegenerateSynthesis?: boolean; synthesisRevision?: string };
-type ActiveRun = { runId: string; startedAt: string; storeName: string; researchFocus?: string; synthesisModel?: SynthesisModel; kind?: "analyze" | "merge" };
+type AnalysisJob = { key: string; status: "pending" | "running" | "done" | "failed"; attempts: number; maxAttempts: number; label: string; note?: string; error?: string; directPages?: DirectPageReceipt[]; continuationCount?: number };
+type RunState = { status: "cancelled" | "running" | "done" | "failed" | "trashed" | "deleted"; progressStage: string; startedAt?: string; deadlineAt?: string; researchFocus?: string; synthesisModel?: SynthesisModel; socialMode?: SocialMode; jobs?: AnalysisJob[]; report?: Report; error?: string; canRegenerateSynthesis?: boolean; synthesisRevision?: string };
+type ActiveRun = { runId: string; startedAt: string; storeName: string; researchFocus?: string; synthesisModel?: SynthesisModel; socialMode?: SocialMode; kind?: "analyze" | "merge" };
 const RESEARCH_FOCUS_LIMIT = 2000;
 const RUN_STAGES = [
   { key: "market", label: "市場・競合調査" },
@@ -113,7 +115,13 @@ const RUN_STAGES = [
   { key: "social_history", label: "Xの過去の傾向・反証" },
   { key: "synthesis", label: "反証の確認・レポート統合" },
 ];
-function agentTitle(id: string) {
+const SAVED_STAGE_LABELS: Record<string, string> = {
+  social_recent: "Grok Botの保存レポート",
+  social_history: "過去のX調査記録",
+};
+function agentTitle(agent: Agent) {
+  if (isSavedSocial(agent)) return "保存レポート・過去のX調査";
+  const { id } = agent;
   if (id === "merge" || id.startsWith("merge-source-")) return "レポート統合";
   return RUN_STAGES.find((stage) => stage.key === id)?.label ?? (id.startsWith("social") ? "X・SNSの評判" : "専門調査");
 }
@@ -122,7 +130,8 @@ function readActiveRun(userId: string): ActiveRun | null {
   try {
     const saved = JSON.parse(localStorage.getItem(activeRunStorageKey(userId)) || "null");
     return saved && typeof saved.runId === "string" && typeof saved.startedAt === "string" && typeof saved.storeName === "string"
-      ? { runId: saved.runId, startedAt: saved.startedAt, storeName: saved.storeName, synthesisModel: synthesisOption(saved.synthesisModel)?.id, researchFocus: typeof saved.researchFocus === "string" ? saved.researchFocus.slice(0, RESEARCH_FOCUS_LIMIT) : undefined, kind: saved.kind === "merge" ? "merge" : "analyze" } : null;
+      ? { runId: saved.runId, startedAt: saved.startedAt, storeName: saved.storeName, synthesisModel: synthesisOption(saved.synthesisModel)?.id,
+        socialMode: saved.socialMode === "saved" || saved.socialMode === "paid" ? saved.socialMode : undefined, researchFocus: typeof saved.researchFocus === "string" ? saved.researchFocus.slice(0, RESEARCH_FOCUS_LIMIT) : undefined, kind: saved.kind === "merge" ? "merge" : "analyze" } : null;
   } catch { return null; }
 }
 function saveActiveRun(userId: string, run: ActiveRun) {
@@ -243,9 +252,13 @@ function RunProgress({ run, state, polling, retrying, busy, notice, onRetry, onR
   const elapsedLabel = Number.isFinite(elapsed) ? `${Math.floor(elapsed / 60)}分${String(elapsed % 60).padStart(2, "0")}秒` : "確認中";
   const isMerge = run.kind === "merge" || !!state?.jobs?.some((job) => job.key === "merge_reports" || job.key === "merge_selected_hermes_v1");
   const model = isMerge ? undefined : synthesisOption(state?.synthesisModel ?? run.synthesisModel);
+  const savedMode = !isMerge && (state?.socialMode ?? run.socialMode) === "saved";
   const jobs: AnalysisJob[] = isMerge
     ? (state?.jobs?.length ? state.jobs : [{ key: "merge_reports", label: "レポートの統合", status: "running", attempts: 0, maxAttempts: 4 }])
-    : RUN_STAGES.map((stage) => state?.jobs?.find((job) => job.key === stage.key) ?? { ...stage, status: "pending", attempts: 0, maxAttempts: 3 });
+    : RUN_STAGES.map((stage) => state?.jobs?.find((job) => job.key === stage.key) ?? {
+      key: stage.key, label: savedMode ? SAVED_STAGE_LABELS[stage.key] ?? stage.label : stage.label,
+      status: "pending", attempts: 0, maxAttempts: 3,
+    });
   const failed = state?.status === "failed";
   const regenerationAvailable = !isMerge && failed && state?.canRegenerateSynthesis === true && !!state.synthesisRevision;
   const done = jobs.filter((job) => job.status === "done").length;
@@ -256,17 +269,20 @@ function RunProgress({ run, state, polling, retrying, busy, notice, onRetry, onR
         <button type="button" className="run-check-button run-stop" disabled={busy || retrying || stopping || state?.status === "done"} onClick={onStop}>{stopping ? "中止を確認中…" : "中止してクリア"}</button>
       </div>
     </header>
-    <p className="run-guidance">{isMerge ? "新しいレポートの統合には OpenAI gpt-6.3-astra を使います。画面を閉じても処理は続き、同じアカウントで開くと進行状況を確認できます。完了すると「統合版」タブに保存されます。" : "調査結果は段階ごとに保存されます。画面を閉じても調査は続き、同じアカウントで開くと進行状況を確認できます。X調査は直近と過去を分けて実行し、再試行を含む解析には30分以上かかる場合があります。"}</p>
+    <p className="run-guidance">{isMerge ? "新しいレポートの統合には OpenAI gpt-6.3-astra を使います。画面を閉じても処理は続き、同じアカウントで開くと進行状況を確認できます。完了すると「統合版」タブに保存されます。" : savedMode
+      ? "同じ店舗のGrok Botレポートと過去のX調査記録を確認します。資料が不足しても有料のGrok APIは使いません。画面を閉じても解析は続きます。"
+      : "調査結果は段階ごとに保存されます。画面を閉じても調査は続きます。有料のGrok APIで直近と過去を分けてXを調査するため、再試行を含めて30分以上かかる場合があります。"}</p>
     <ResearchFocusNote text={state?.researchFocus ?? run.researchFocus}/>
     {notice && <div className="run-connection-notice" role="status">{notice}</div>}
     <ol className="run-job-list">{jobs.map((job, index) => {
       const writing = job.key === "synthesis" && job.status === "running";
       const continuationCount = writing ? job.continuationCount ?? 0 : 0;
-      const statusLabel = writing ? "検証・執筆中" : statusNames[job.status];
-      return <li key={job.key} className={`run-job ${job.status}`}><span className="run-job-mark" aria-hidden="true">{job.status === "done" ? "✓" : index + 1}</span><div><b>{job.label || RUN_STAGES[index].label}</b><small>{continuationCount > 0 ? `執筆を継続中（${continuationCount}回目）` : statusLabel}{continuationCount === 0 && job.attempts > 0 ? ` · 試行 ${job.attempts}/${job.maxAttempts}回` : ""}</small>{job.error && <p>{job.status === "running" || job.status === "pending" ? "前回の試行: " : ""}{job.error}</p>}</div></li>;
+      const checkingRecords = savedMode && SAVED_STAGE_LABELS[job.key] && job.status === "running";
+      const statusLabel = writing ? "検証・執筆中" : checkingRecords ? "保存資料を確認中" : statusNames[job.status];
+      return <li key={job.key} className={`run-job ${job.status}`}><span className="run-job-mark" aria-hidden="true">{job.status === "done" ? "✓" : index + 1}</span><div><b>{job.label || RUN_STAGES[index].label}</b><small>{continuationCount > 0 ? `執筆を継続中（${continuationCount}回目）` : statusLabel}{continuationCount === 0 && job.attempts > 0 ? ` · 試行 ${job.attempts}/${job.maxAttempts}回` : ""}</small>{job.note && <p className="job-note">{job.note}</p>}{job.error && <p>{job.status === "running" || job.status === "pending" ? "前回の試行: " : ""}{job.error}</p>}</div></li>;
     })}</ol>
     <DirectPageStatus pages={state?.jobs?.find((job) => job.key === "gourmet")?.directPages}/>
-    {failed && <div className="run-failure-note"><b>完成済みの調査結果を保持しています。</b><p>{state?.error || "完了しなかった調査があります。"}</p><p>{regenerationAvailable ? "保存済み応答の再確認では、新しいAI生成を行いません。統合を作り直す場合だけ、別途確認のうえ追加API料金が発生します。完了済みの4つの専門調査は再実行しません。" : "再開すると、同じ解析の未完了の調査を再試行します。再試行分のAPI料金が発生する場合があります。"}この解析を閉じても、保存済みの調査結果や料金記録は削除されません。</p></div>}
+    {failed && <div className="run-failure-note"><b>完成済みの調査結果を保持しています。</b><p>{state?.error || "完了しなかった調査があります。"}</p><p>{regenerationAvailable ? "保存済み応答の再確認では、新しいAI生成を行いません。統合を作り直す場合だけ、別途確認のうえ追加API料金が発生します。完了済みの4つの工程は再実行しません。" : "再開すると、同じ解析の未完了の調査を再試行します。再試行分のAPI料金が発生する場合があります。"}この解析を閉じても、保存済みの調査結果や料金記録は削除されません。</p></div>}
     <div className="run-actions">{failed && <button type="button" className="primary-button" disabled={busy || polling || retrying || !!notice} onClick={onRetry}>{retrying ? "再開を確認しています…" : regenerationAvailable ? "保存済み応答を再確認（追加生成なし）" : "未完了の調査を再開"}</button>}{regenerationAvailable && !busy && !polling && !retrying && !notice && <button type="button" className="run-check-button" onClick={onRegenerate}>統合だけ作り直す（追加API料金）</button>}{!polling && <button type="button" className="run-check-button" disabled={busy || retrying} onClick={onCheck}>進行状況を再確認</button>}{failed && <button type="button" className="run-check-button" disabled={busy || polling || retrying || !!notice} onClick={onClose}>この解析を閉じて新しく分析</button>}</div>
   </section>;
 }
@@ -367,7 +383,8 @@ export default function App() {
   const [storeUrl, setStoreUrl] = useState(() => officialStoreUrl("マルゴ四谷"));
   const [groupName, setGroupName] = useState("マルゴグループ");
   const [researchFocus, setResearchFocus] = useState("");
-  const [synthesisModel, setSynthesisModel] = useState<SynthesisModel>(SYNTHESIS_MODELS[0].id);
+  const [synthesisModel, setSynthesisModel] = useState<SynthesisModel>(DEFAULT_SYNTHESIS_MODEL);
+  const [socialMode, setSocialMode] = useState<SocialMode>("saved");
   const [selectedSiteIds, setSelectedSiteIds] = useState<string[]>(["tabelog"]);
   const [siteUrls, setSiteUrls] = useState<Record<string, string>>(() => {
     const store = STORE_CATALOG.find(store => store.url === officialStoreUrl("マルゴ四谷"));
@@ -431,6 +448,7 @@ export default function App() {
     setReportFilter(filter);
   }
   const selected = useMemo(() => reports.find((report) => report.id === selectedId) ?? reports[0] ?? null, [reports, selectedId]);
+  const savedSocial = selected?.agents.find(isSavedSocial);
   const reportModel = selected && reportKind(selected) === "app" ? synthesisOption(selected.synthesisModel) : undefined;
   const selectedSiteNames = [...SITE_OPTIONS.filter((site) => selectedSiteIds.includes(site.id)).map((site) => site.name), ...customSites.filter((site) => site.name.trim() && site.url.trim()).map((site) => site.name.trim())];
   const selectedSiteSummary = selectedSiteNames.length > 2 ? `${selectedSiteNames.slice(0, 2).join("・")} ほか${selectedSiteNames.length - 2}件` : selectedSiteNames.join("・");
@@ -534,9 +552,10 @@ export default function App() {
         if (!current()) return;
         setRunState(state);
         if ((state.startedAt && state.startedAt !== run.startedAt) || (state.researchFocus !== undefined && state.researchFocus !== run.researchFocus)
+          || (state.socialMode && state.socialMode !== run.socialMode)
           || (state.synthesisModel && state.synthesisModel !== run.synthesisModel)) {
           run = { ...run, startedAt: state.startedAt || run.startedAt, researchFocus: state.researchFocus ?? run.researchFocus,
-            synthesisModel: state.synthesisModel ?? run.synthesisModel };
+            synthesisModel: state.synthesisModel ?? run.synthesisModel, socialMode: state.socialMode ?? run.socialMode };
           setActiveRun(run); saveActiveRun(userId, run);
         }
       }, (notice) => { if (current()) setRunNotice(notice); });
@@ -587,7 +606,8 @@ export default function App() {
       ++reportRevision.current; reportMutation.current = false; runMutation.current = false; setStopping(false); displayedRun.current = null;
       setTrashedReports([]); setTrashCount(0); setTrashCursor(null); setTrashLoading(false); setTrashError(""); setBusyReportId(null); setDeleteTarget(null); setReportNotice(null);
       activePoll.current?.controller.abort(); activePoll.current = null;
-      setSynthesisModel(SYNTHESIS_MODELS[0].id);
+      setSynthesisModel(DEFAULT_SYNTHESIS_MODEL);
+      setSocialMode("saved");
       setReportsKnown(false); setReports([]); setSelectedId(null); setActiveRun(null); setRunState(null); setRunNotice(""); setWorking(null); setPolling(false); setRetrying(false); setDiscoveringRun(!!nextUserId); setError("");
       setResearchFocus("");
       if (!nextUserId) { setLoading(false); return; }
@@ -679,13 +699,16 @@ export default function App() {
     if (focus.length > RESEARCH_FOCUS_LIMIT) { setError("特に調べてほしいことは2,000文字以内で入力してください"); return; }
     setWorking("analysis"); setRunState(null); setRunNotice(""); setError(""); setErrorTitle("処理を完了できませんでした");
     try {
-      const started = await invoke<{ runId: string }>({ action: "analyze", storeName, storeUrl, groupName, selectedSites, synthesisModel, ...(focus ? { researchFocus: focus } : {}) });
-      const run = { runId: started.runId, storeName, startedAt: new Date().toISOString(), researchFocus: focus, synthesisModel, kind: "analyze" as const };
+      const started = await invoke<{ runId: string }>({ action: "analyze", storeName, storeUrl, groupName, selectedSites, synthesisModel, socialMode, ...(focus ? { researchFocus: focus } : {}) });
+      const run = { runId: started.runId, storeName, startedAt: new Date().toISOString(), researchFocus: focus, synthesisModel, socialMode, kind: "analyze" as const };
       saveActiveRun(userId, run);
       if (currentUserId.current !== userId || authEpoch.current !== epoch) return;
       await completeAnalysisRun(run, userId);
     } catch (e) { if (currentUserId.current === userId && authEpoch.current === epoch) setError(analysisErrorMessage(e)); }
-    finally { if (currentUserId.current === userId && authEpoch.current === epoch) setWorking(null); }
+    finally {
+      // A paid choice belongs to this submission only, even if the receipt was lost.
+      if (currentUserId.current === userId && authEpoch.current === epoch) { setSocialMode("saved"); setWorking(null); }
+    }
   }
   async function startMerge() {
     const userId = currentUserId.current;
@@ -737,7 +760,7 @@ export default function App() {
     runMutation.current = true;
     const current = () => currentUserId.current === userId && authEpoch.current === epoch;
     try {
-      if (!window.confirm("完了済みの4つの専門調査を保持し、統合だけを1回作り直します。追加API料金が発生します（金額は未確定）。失敗しても自動で再生成しません。追加料金に同意して実行しますか？")) return;
+      if (!window.confirm("完了済みの4つの工程の結果を保持し、統合だけを1回作り直します。追加API料金が発生します（金額は未確定）。失敗しても自動で再生成しません。追加料金に同意して実行しますか？")) return;
       if (!current()) return;
       setRetrying(true); setError("");
       // Keep each account/run/completed-response identity across reloads and unknown outcomes.
@@ -851,7 +874,10 @@ export default function App() {
     });
     setConfirmMixedStores(false);
   }
-  const missing = [!health.openai && "OpenAI", !health.gemini && "Gemini", !health.xai && "xAI"].filter(Boolean);
+  const showPaidX = activeRun
+    ? activeRun.kind !== "merge" && (runState?.socialMode ?? activeRun.socialMode) === "paid"
+    : socialMode === "paid";
+  const missing = [!health.openai && "OpenAI", !health.gemini && "Gemini", showPaidX && !health.xai && "xAI"].filter(Boolean);
   if (!session) return <LoginForm loginId={loginId} password={password} rememberLogin={rememberLogin} hasRememberedLogin={hasRememberedLogin} signingIn={signingIn} error={error} onLoginIdChange={setLoginId} onPasswordChange={setPassword} onRememberChange={changeRememberLogin} onClearRemembered={forgetRememberedLogin} onSubmit={signIn}/>;
   return <div className="app-shell">
     <aside className="sidebar">
@@ -906,17 +932,18 @@ export default function App() {
             setSiteUrls(Object.fromEntries(sites.map((site) => [site.id, site.url])));
             setCustomSites(sites.filter((site) => site.id.startsWith("custom-")));
           }
+          setSocialMode("saved");
           setResearchExpanded(!researchExpanded);
         }} aria-expanded={researchExpanded} aria-controls="research-controls">{researchExpanded ? "入力欄を閉じる ↑" : "店舗・条件を指定して新しい分析 ＋"}</button></div>}
         <section id="research-controls" className={`control-column ${selected && !researchExpanded ? "research-collapsed" : ""}`}>
           <form className="panel form-panel" onSubmit={startAnalysis}>
             <div className="panel-kicker">新しいリサーチ</div><h2>調べたいお店を指定</h2>
-            <p className="muted form-intro">専門分野の異なる3つのAIが調査し、根拠を確認してひとつの改善レポートにまとめます。</p><p className="analysis-reference-note">分析の開始前に、参照ファイルのうち有効なものを読み込み、掲載文のNGワード・推奨ワード・改善案内と照合します。「参照ファイル」から追加・削除できます。</p>
-            <StoreNameInput value={storeName} onChange={setStoreName} onSelectStore={(store) => {
+            <p className="muted form-intro">市場・競合とグルメ媒体を調べ、Xの情報と照らし合わせて改善策をまとめます。</p><p className="analysis-reference-note">分析の開始前に、参照ファイルのうち有効なものを読み込み、掲載文のNGワード・推奨ワード・改善案内と照合します。「参照ファイル」から追加・削除できます。</p>
+            <StoreNameInput value={storeName} onChange={(name) => { setStoreName(name); setSocialMode("saved"); }} onSelectStore={(store) => {
               setStoreUrl(store.url);
               setSiteUrls((urls) => ({ ...urls, tabelog: store.tabelogUrl, google_maps: store.googleMapsUrl }));
             }} />
-            <label>店舗の公式サイト・基準URL<input required type="url" value={storeUrl} onChange={(e) => setStoreUrl(e.target.value)} placeholder="https://..." /></label>
+            <label>店舗の公式サイト・基準URL<input required type="url" value={storeUrl} onChange={(e) => { setStoreUrl(e.target.value); setSocialMode("saved"); }} placeholder="https://..." /></label>
             <label>グループ名 <span className="optional">任意</span><input value={groupName} onChange={(e) => setGroupName(e.target.value)} placeholder="系列店も比較します" /></label>
             <div className="research-focus-field">
               <label htmlFor="research-focus">特に調べてほしいこと <span className="optional">任意</span></label>
@@ -943,7 +970,17 @@ export default function App() {
             <div className="research-roles">
               <div><span className="role-icon market">M</span><span><b>市場・競合</b><small>GPT-6.1 Terra · Web調査</small></span></div>
               <div><span className="role-icon gourmet">G</span><span><b>グルメ媒体</b><small>Gemini · ページ本文と検索</small></span></div>
-              <div><span className="role-icon social">X</span><span><b>SNS・Xの声</b><small>Grok · X Search</small></span></div>
+              <div><span className="role-icon social">X</span><span><b>Xの情報</b><small>{showPaidX ? "Grok API · 有料のX検索" : "Grok Bot · 保存資料の自動統合"}</small></span></div>
+            </div>
+            <div className={`social-choice${showPaidX ? " paid" : ""}`}>
+              <label>
+                <input type="checkbox" checked={showPaidX} disabled={!!working || !!activeRun || discoveringRun}
+                  autoComplete="off" aria-describedby="social-help" onChange={(e) => setSocialMode(e.target.checked ? "paid" : "saved")} />
+                有料のGrok APIでXを追加調査（追加料金）
+              </label>
+              <p id="social-help" aria-live="polite">{showPaidX
+                ? "今回のみ、保存資料の代わりに直近12か月とそれ以前の投稿を検索します。再試行にも料金がかかる場合があります。"
+                : "同じ店舗のGrok Botレポートと過去のX調査を自動で統合します。保存資料が古い場合や見つからない場合も、未確認の範囲を明記し、有料のX検索は行いません。"}</p>
             </div>
             <SynthesisPicker value={runState?.synthesisModel ?? activeRun?.synthesisModel ?? synthesisModel}
               disabled={!!working || !!activeRun || discoveringRun} onChange={setSynthesisModel} />
@@ -952,7 +989,7 @@ export default function App() {
             <div className="privacy-note">公開情報を対象に調査します。AI APIキーはSupabase Edge Functionからのみ利用します。</div>
           </form>
 
-                    <div className="panel process-panel"><div className="panel-kicker">調査の進め方</div><div className="process-step"><i>01</i><div><b>分野別に調査</b><small>3つのAIがそれぞれ独立して検索</small></div></div><div className="process-step"><i>02</i><div><b>相互に検証</b><small>矛盾・反証・未確認を整理</small></div></div><div className="process-step"><i>03</i><div><b>統合レポート</b><small>出典付きの優先施策にまとめる</small></div></div></div>
+                    <div className="panel process-panel"><div className="panel-kicker">調査の進め方</div><div className="process-step"><i>01</i><div><b>分野別に調査</b><small>{showPaidX ? "市場・グルメ媒体・Xを個別に検索" : "市場・グルメ媒体を調べ、保存資料を確認"}</small></div></div><div className="process-step"><i>02</i><div><b>相互に検証</b><small>矛盾・反証・未確認を整理</small></div></div><div className="process-step"><i>03</i><div><b>統合レポート</b><small>出典付きの優先施策にまとめる</small></div></div></div>
         </section>
 
         <section className="result-column">
@@ -962,14 +999,16 @@ export default function App() {
           {activeRun && <RunProgress run={activeRun} state={runState} polling={polling} retrying={retrying} busy={working === "question" || stopping} stopping={stopping} onStop={() => { void stopAnalysisRun(); }} notice={runNotice} onRetry={() => { void retryAnalysisRun(); }} onRegenerate={() => { void regenerateSynthesis(); }} onCheck={() => { const userId = currentUserId.current; if (userId && !working && !retrying && !runMutation.current) void completeAnalysisRun(activeRun, userId); }} onClose={closeFailedAnalysisRun}/>}
           {working === "analysis" && !activeRun && <div className="panel live-progress"><div className="spinner large"/><div><b>開始を確認しています</b><span>受付が完了すると、進行状況を表示します。</span></div></div>}
           {selected ? <>
-            <section className="report-heading panel"><div><span className="eyebrow">ANALYSIS REPORT · {dateLabel(selected.createdAt)}</span><div className="report-title-row"><h2>{selected.storeName}</h2><ReportSourceBadge report={selected} size="md" />{reportModel && <span className="report-model">総合レポート {reportModel.name}（{reportModel.version}）</span>}</div><a href={selected.storeUrl} target="_blank" rel="noreferrer">{selected.storeUrl} ↗</a><div className="selected-site-tags">{(selected.selectedSites ?? []).map((site) => <span key={site.id}>{site.name}</span>)}</div></div><div className="report-header-actions"><span className={`complete-badge ${selected.agents.some((agent) => agent.status !== "done") ? "partial-badge" : ""}`}><i/>{selected.agents.some((agent) => agent.status !== "done") ? "一部の調査が未完了" : "レポート作成完了"}</span><div className="report-action-buttons"><button type="button" onClick={() => window.print()}>印刷・PDF保存</button>{!isSharedReport(selected) && <><ReportShareControls key={`${session.user.id}:${selected.id}`} reportId={selected.id} storeName={selected.storeName} disabled={!!busyReportId || working === "question"}/><button type="button" className="report-trash-button" disabled={!!busyReportId || working === "question"} onClick={() => { void changeReport("trash_report", selected); }}><TrashIcon/>ゴミ箱へ移動</button></>}</div></div></section>
+            <section className="report-heading panel"><div><span className="eyebrow">ANALYSIS REPORT · {dateLabel(selected.createdAt)}</span><div className="report-title-row"><h2>{selected.storeName}</h2><ReportSourceBadge report={selected} size="md" />{reportModel && <span className="report-model">総合レポート {reportModel.name}（{reportModel.version}）</span>}{savedSocial && <span className="report-model">Xは保存資料のみ</span>}</div><a href={selected.storeUrl} target="_blank" rel="noreferrer">{selected.storeUrl} ↗</a><div className="selected-site-tags">{(selected.selectedSites ?? []).map((site) => <span key={site.id}>{site.name}</span>)}</div></div><div className="report-header-actions"><span className={`complete-badge ${selected.agents.some((agent) => agent.status !== "done") ? "partial-badge" : ""}`}><i/>{selected.agents.some((agent) => agent.status !== "done") ? "一部の調査が未完了" : "レポート作成完了"}</span><div className="report-action-buttons"><button type="button" onClick={() => window.print()}>印刷・PDF保存</button>{!isSharedReport(selected) && <><ReportShareControls key={`${session.user.id}:${selected.id}`} reportId={selected.id} storeName={selected.storeName} disabled={!!busyReportId || working === "question"}/><button type="button" className="report-trash-button" disabled={!!busyReportId || working === "question"} onClick={() => { void changeReport("trash_report", selected); }}><TrashIcon/>ゴミ箱へ移動</button></>}</div></div></section>
+            {Array.isArray(savedSocial?.savedResearch) && <div className="saved-social-summary">{savedSocial.savedResearch.map((item, i) =>
+              <p key={i}>{item.note}</p>)}</div>}
             <ResearchFocusNote text={selected.researchFocus}/>
-            {selected.agents.some((agent) => agent.status !== "done") && <div className="coverage-notice"><b>取得範囲が限られた調査があります</b><p>{selected.agents.filter((agent) => agent.status !== "done").map((agent) => agentTitle(agent.id)).join("・")}の専門調査は一部取得または取得失敗となりました。詳細な取得状況は「専門AIの調査」に表示します。このレポートの判断は、確認できた情報の範囲に限られます。</p></div>}
+            {selected.agents.some((agent) => agent.status !== "done") && <div className="coverage-notice"><b>取得範囲が限られた調査があります</b><p>{selected.agents.filter((agent) => agent.status !== "done").map((agent) => agentTitle(agent)).join("・")}の専門調査は一部取得または取得失敗となりました。詳細な取得状況は「専門AIの調査」に表示します。このレポートの判断は、確認できた情報の範囲に限られます。</p></div>}
             <nav className="tabs">{([["report","統合レポート"],["agents","専門AIの調査"],["critique","反証・確認事項"]] as [Tab,string][]).map(([id,label]) => <button key={id} onClick={() => setTab(id)} className={tab === id ? "current" : ""}>{label}</button>)}</nav>
             {tab === "report" && !signingOut && isMergedReport(selected) && !isSharedReport(selected) &&
               <OwnerReportLineage key={JSON.stringify([session.user.id, epoch, ownerLineageEpoch, selected.id, selected.storeName, selected.storeUrl])} ownerId={session.user.id} reportId={selected.id} />}
             {tab === "report" && <article className="panel report-panel"><IntegratedReport text={selected.report}/><details className="sources-block"><summary>統合レポートの参照URLを見る</summary><p className="muted small">各主張の根拠と確認範囲は本文に記載しています。URLがあるだけで、ページ全文の取得や事実の正しさを保証するものではありません。</p><SourceLinks sources={selected.reportSources}/></details></article>}
-            {tab === "agents" && <div className="agent-stack">{selected.agents.map((agent) => <article className="panel agent-panel" key={agent.id}><header><div className={`role-icon ${agent.id === "market" ? "market" : agent.id === "gourmet" ? "gourmet" : "social"}`}>{agent.id.startsWith("social") ? "X" : agent.id[0].toUpperCase()}</div><div><b>{agentTitle(agent.id)}</b><small>{agent.provider}</small></div><span className={`agent-state ${agent.status}`}>{agent.status === "done" ? "応答取得済み" : agent.status === "partial" ? "一部取得" : "取得失敗"}</span></header><DirectPageStatus pages={agent.directPages}/><SpecialistResearch sources={recordedLinks(agent)} text={agent.text} agentId={agent.id} reportText={selected.report} error={agent.error}/><details className="sources-block"><summary>出典の記録があるURL</summary><p className="muted small">検索結果への掲載は、本文を取得できたことや主張が正しいことを保証しません。</p><SourceLinks sources={recordedLinks(agent)}/></details></article>)}</div>}
+            {tab === "agents" && <div className="agent-stack">{selected.agents.map((agent) => <article className="panel agent-panel" key={agent.id}><header><div className={`role-icon ${agent.id === "market" ? "market" : agent.id === "gourmet" ? "gourmet" : "social"}`}>{agent.id.startsWith("social") ? "X" : agent.id[0].toUpperCase()}</div><div><b>{agentTitle(agent)}</b><small>{agent.provider}</small></div><span className={`agent-state ${agent.status}`}>{agent.status === "done" ? isSavedSocial(agent) ? "保存資料を確認済み" : "応答取得済み" : agent.status === "partial" ? "一部取得" : "取得失敗"}</span></header><DirectPageStatus pages={agent.directPages}/><SpecialistResearch savedSocial={isSavedSocial(agent)} sources={recordedLinks(agent)} text={agent.text} agentId={agent.id} reportText={selected.report} error={agent.error}/><details className="sources-block"><summary>出典の記録があるURL</summary><p className="muted small">検索結果への掲載は、本文を取得できたことや主張が正しいことを保証しません。</p><SourceLinks sources={recordedLinks(agent)}/></details></article>)}</div>}
             {tab === "critique" && <article className="panel report-panel"><div className="panel-kicker">FACT CHECK</div><h3>統合担当による反証・根拠の照合</h3><p className="muted small">専門AIの調査を照合し、採用・修正・保留した判断と理由を示します。同じ資料の転載や同じモデルによる再確認は、独立した証拠として数えません。</p><TextPanel text={selected.critique}/><div className="sources-block"><b>検証時の参照URL</b><SourceLinks sources={selected.critiqueSources}/></div></article>}
             <section className="panel qa-panel"><div className="qa-heading"><div><span className="panel-kicker">REPORT FOLLOW-UP</span><h3>レポートに質問する</h3></div><span>この調査結果を引き継いで回答</span></div>
               <div className="conversation">{selected.followups.map((item,index) => <div className="qa-pair" key={`${item.at}-${index}`}><div className="question-bubble">{item.question}</div><div className="answer-bubble"><TextPanel text={item.answer}/><SourceLinks sources={item.sources}/></div></div>)}</div>

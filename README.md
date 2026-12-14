@@ -5,12 +5,12 @@
 ## Data isolation and secrets
 
 - 保存先はこのアプリ専用の`restaurant_insight_reports`、`restaurant_insight_followups`、`restaurant_insight_runs`、`restaurant_insight_jobs`、`restaurant_insight_cost_events`です。既存の`ai_reports`、`ai_usage`を含む他アプリのテーブルは読み書きしません。
-- 全テーブルでRLSを有効にします。ユーザー向けAPIはJWT認証し、自分のレポート・利用量・進行状況だけを返します。ジョブ本体はservice_role専用で、ブラウザーから直接参照・更新できません。
-- OpenAI、Gemini、xAIのAPIキーはSupabase Dashboardの **Edge Functions → Secrets** に`OPENAI_API_KEY`、`GEMINI_API_KEY`、`XAI_API_KEY`として登録します。APIキー用のDBテーブルは作りません。関数実行環境だけが値を読み、ブラウザーやレポート行には返しません。
+- 全テーブルでRLSを有効にします。ユーザー向けAPIはJWT認証し、本人のレポート・利用量・進行状況と、アプリ内で共有されているGrok Botのレポートを返します。ジョブ本体はservice_role専用で、ブラウザーから直接参照・更新できません。
+- OpenAI、Gemini、任意の有料X調査用のxAIのAPIキーはSupabase Dashboardの **Edge Functions → Secrets** に`OPENAI_API_KEY`、`GEMINI_API_KEY`、`XAI_API_KEY`として登録します。APIキー用のDBテーブルは作りません。関数実行環境だけが値を読み、ブラウザーやレポート行には返しません。
 - 1ユーザーあたりの分析開始は1時間10回までに制限し、実行状態を`restaurant_insight_runs`へ記録します。
 - `restaurant_insight_cost_events`には各プロバイダーAPI応答が返す利用量と米ドルの標準料金を呼び出し単位で保存します。画面では、モデルごとの公式公開単価とツール利用料から積算した金額を、基準日を明示した参考レートで円に換算します。実際の請求額は各社の無料枠・契約割引・税・決済時の為替などによって異なります。利用量やモデル単価を取得できない呼び出しは料金未確定と表示します。
 - GitHub Actions は平日の18:17と21:17（日本時間）に日本銀行の日次公表資料を確認し、ドル円の中心相場を料金画面に反映します。休場日や取得に失敗した日は、最後に検証できたレートを基準日とともに表示します。
-- 新しい店舗分析の「反証・総合レポート」では、`gpt-6.3-astra`（初期値）、`gpt-6.2-sol`、`gpt-6.1-terra`から選べます。推論強度はすべて`medium`で、選択は解析ごとに保存します。市場・競合調査と質問回答は`gpt-6.1-terra`、保存済みレポート同士の統合は`gpt-6.3-astra`を使用します。Geminiは`gemini-3.8-flash`、xAIは`grok-4.7`を既定値とし、呼び出しで実際に使ったモデルIDと料金スナップショットも保存します。
+- 新しい店舗分析の「反証・総合レポート」では、`gpt-6.3-astra`、`gpt-6.2-sol`（初期値）、`gpt-6.1-terra`から選べます。推論強度はすべて`medium`で、選択は解析ごとに保存します。市場・競合調査と質問回答は`gpt-6.1-terra`、保存済みレポート同士の統合は`gpt-6.3-astra`を使用します。Geminiは`gemini-3.8-flash`、xAIは`grok-4.7`を既定値とし、呼び出しで実際に使ったモデルIDと料金スナップショットも保存します。
 
 ## Local development
 
@@ -40,12 +40,17 @@ IDとパスワードでログインします（Supabase Authの`signInWithPasswo
 
 1. `supabase/migrations/`の未適用分を確認し、このアプリのmigrationだけを`gourmet`へ適用します。共有DBへの一括db pushは使いません。永続ジョブmigrationはpg_cron / pg_netを有効化し、専用dispatcherを毎分実行します。
 2. `restaurant-analysis`を`verify_jwt = true`、`restaurant-analysis-worker`を`verify_jwt = false`で配置します。両方に依存ファイル`restaurant-analysis/core.ts`を含めます。workerはDBが発行する256bit・120秒有効・1回限りのジョブ別トークンをservice専用RPCで照合します。匿名リクエストだけでは処理を開始できません。既存のユーザーAPIのJWT認証は維持します。
-3. Supabase Dashboard → Edge Functions → Secretsに3社のAPIキーを設定します。`.env.local`にはSupabaseの公開キーだけを置き、AI APIキーは置きません。
+3. Supabase Dashboard → Edge Functions → SecretsにOpenAIとGeminiのAPIキーを設定します。追加のX検索を提供する場合はxAIのキーも設定します。`.env.local`にはSupabaseの公開キーだけを置き、AI APIキーは置きません。
 4. Supabase Security Advisorsを確認し、このアプリの権限を検証します。jobsはRLS有効・ユーザー向けpolicyなしが意図した設定です。
 
 pg_netの`net`スキーマはData APIに公開しないでください。2026-10-31の検証ではRESTの公開対象外で、匿名・認証ユーザーがdispatcherを実行する権限もありません。管理対象のpg_netテーブルは`supabase_admin`所有のため、追加のREVOKE migrationだけではACLは変更されませんでした。トークンの保護をこのREVOKEの成功に依存させず、スキーマ非公開・短い有効期限・単一ジョブへの束縛・一度限りの使用を維持します。
 
-検索はOpenAI Web Search、Gemini Google Search、xAI X Searchを使います。3社すべての調査完了を必須とし、GeminiからOpenAIへの自動代替は行いません。各社の利用料金が発生します。
+## 新規店舗分析とXの情報
+
+- 初期設定では市場・競合をOpenAI、掲載媒体をGeminiで調べます。どちらも必須です。同店のGrok Botレポートと本人の過去の有料X調査を同じ総合分析に渡します。別のレポート統合処理やGrok APIの呼び出しは発生しません。総合分析の料金には保存資料の入力分も含まれます。
+- 検索時は店舗名と公式URLを両方照合します。削除済み・別支店・他人の非公開分析・保存資料を再利用したレポートは採用しません。分析開始までの記録から、Grok Botは最大8件、過去のX調査は最大4件を対象に、X投稿、前回からの変化や反例を優先して抜粋します。資料が45日以上前の場合は注意書きを付け、欠落や取得不能は未確認とします。原本は変更しません。
+- 有料のX検索を明示的に選んだ場合だけ、保存資料の代わりに従来の直近と過去のX検索を実行します。選択は今回の解析に限ります。実行中の再開・統合応答の再確認には保存した設定と調査結果を使用します。
+- 既存の5工程を維持しています。更新は `restaurant-analysis-worker`、`restaurant-analysis`、画面の順で反映します。
 
 グルメ媒体調査では、登録済みの店舗公式ページと、選択した食べログの店舗情報・コース一覧をサーバーが直接取得します。ブラウザー実行サービスを設定すると、直接取得に失敗したページをサーバー側のブラウザーで開き、表示後のテキストを取得します。取得できた営業時間、貸切、個室、コースの説明や価格などは、出典URL・確認日時とともにGeminiへ渡します。どちらの方法でも取得できないページやその他の選択媒体は検索で補足します。ブラウザーで取得したページと失敗理由は、解析中と保存後の「専門AIの調査」に表示します。
 

@@ -1257,3 +1257,119 @@ Deno.test("a missing secondary menu URL cannot force another generation on any s
     });
   });
 });
+
+Deno.test("saved social jobs, including empty or inaccessible archives, complete all ten sections in one synthesis without xAI", async () => {
+  const started_at = "2026-12-14T03:00:00Z";
+  const branch = { store_url: qualityInput.storeUrl, store_name: qualityInput.storeName,
+    created_at: "2026-12-12T01:00:00Z", deleted_at: null };
+  const post = "https://x.com/sample/status/234";
+  const rows = [
+    { ...branch, source: "gourmet_checker", id: "bot", report_sources: [post, "https://old.test/menu"],
+      report: JSON.stringify({ detailSections: [{ title: "X上の言及", body: "価格についての過去の言及。" }] }) },
+    { ...branch, source: "insight_studio", id: "prior", user_id: run.user_id,
+      agents: [{ ...social, text: "過去の調査での反例。" + post, toolSources: [post] }] },
+    { ...branch, source: "insight_studio", id: "other", user_id: "other",
+      agents: [{ ...social, text: "別の利用者の非公開情報。" }] },
+  ];
+  for (const mode of ["populated", "empty", "readError"] as const) {
+    const selectedModel = mode === "populated" ? "gpt-6.2-sol" : mode === "empty" ? "gpt-6.1-terra" : synthesisModel;
+    const input = { ...qualityInput, synthesisModel: selectedModel, socialMode: "saved" };
+    const sources = structuredClone(research);
+    const d = fakeDatabase([], sources, input);
+    let prompt = "", reads = 0;
+    const methods: string[] = [];
+    const db = {
+      from(table: string) {
+        assert.equal(table, "restaurant_insight_reports");
+        reads++;
+        const filters: Record<string, unknown> = {};
+        const q = {
+          select() { return q; },
+          eq(key: string, value: string) { filters[key] = value; return q; },
+          is(key: string, value: unknown) { filters[key] = value; return q; },
+          lte(key: string, value: string) { filters[key] = value; return q; },
+          contains(key: string, value: unknown) { filters[key] = value; return q; },
+          order() { return q; },
+          limit() { return response(); },
+          in() { return response(); },
+        };
+        function response() {
+          assert.equal(filters.deleted_at, null);
+          assert.equal(filters.created_at, started_at);
+          assert.ok(["gourmet_checker", "insight_studio"].includes(String(filters.source)));
+          if (filters.source === "insight_studio") {
+            assert.equal(filters.user_id, run.user_id);
+            assert.deepEqual(JSON.parse(String(filters.agents)), [{ id: "social", provider: "xAI Grok", status: "done" }]);
+          }
+          return { data: mode === "empty" ? [] : rows, error: mode === "readError" ? "offline" : null };
+        }
+        return q;
+      },
+      async rpc(name: string, args: any) {
+        if (name === "restaurant_insight_finish_job") {
+          assert.equal(args.p_error, null);
+          const row = sources.find(s => s.job_key === args.p_job_id)!;
+          row.output = structuredClone(args.p_output);
+        }
+        return { data: true };
+      },
+    };
+    const reply = withIntegrityReviews(qualityReport(), mode === "populated" ?
+      [market, gourmet, { ...social, text: "価格についての過去の言及。" }] : [market, gourmet]);
+    const coverage = reply.researchCoverage.find((r: any) => r.targetId === "social")!;
+    coverage.status = "verified";
+    if (mode === "populated") {
+      coverage.sources = [post];
+      reply.claimReviews[2].decision = "supported";
+      reply.claimReviews[2].sources = [post];
+    }
+    await withProvider(async (url, init) => {
+      methods.push(init?.method ?? "GET");
+      assert.equal(new URL(String(url)).hostname, "api.openai.com");
+      if (init?.method === "POST") {
+        const payload = JSON.parse(String(init.body));
+        prompt = payload.input;
+        assert.equal(payload.model, selectedModel);
+        assert.equal(payload.reasoning.effort, "medium");
+        return providerResponse("queued", selectedModel);
+      }
+      const result = await providerSegment(responseId, "completed", JSON.stringify({ critique: "取得範囲を確認", report: reply })).json();
+      return Response.json({ ...result, model: selectedModel });
+    }, async () => {
+      for (const row of sources.slice(2)) {
+        const job = { id: row.job_key, job_key: row.job_key, attempts: 1, lease_token: "lease" };
+        await executeJob(db, job, { ...run, input, started_at });
+        const before = reads;
+        assert.equal(row.output.provider, "Grok Bot（保存資料）");
+        await executeJob(db, { ...job, attempts: 2, output: row.output }, { ...run, input, started_at });
+        assert.equal(reads, before);
+      }
+      assert.deepEqual(methods, []);
+      await d.execute(1);
+      assert.match(prompt, /saved_social_no_xai/);
+      assert.doesNotMatch(prompt, /all_three_providers_required|別の利用者|3社すべて|old.test/);
+      if (mode === "populated") {
+        assert.match(prompt, /過去の調査での反例/);
+        assert.match(prompt, /価格についての過去の言及/);
+        assert.equal(d.saved.sourceIndex.filter((u: string) => u === post).length, 1);
+      } else {
+        assert.match(prompt, /socialのclaimReviewsは作らず/);
+        assert.match(prompt, mode === "empty" ? /利用可能な記録がありません/ : /読み込めません/);
+      }
+      await d.execute(2); await d.execute(3);
+      assert.deepEqual(methods, ["POST", "GET"]);
+      assert.equal(d.costs.length, 1);
+      assert.equal(d.costs[0].operation, "fact_check_synthesis");
+      const report = JSON.parse(d.saved.report_row.report);
+      assert.equal(report.detailSections.length, 10);
+      assert.equal(report.qualityGate.savedResearch.freshXSearch, false);
+      assert.equal(report.researchCoverage.find((c: any) => c.targetId === "social").status,
+        mode === "populated" ? "partial" : "unavailable");
+      assert.equal(d.saved.report_row.agents[2].toolSources, undefined);
+      if (mode === "populated") {
+        assert.deepEqual(report.qualityGate.savedResearch.references.flatMap((r: any) => r.reportIds), ["bot", "prior"]);
+        assert.equal(report.claimReviews[2].decision, "conditional");
+      }
+    });
+  }
+});

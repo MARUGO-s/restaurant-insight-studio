@@ -104,7 +104,7 @@ Deno.test("three independent providers are required for synthesis and missing Ge
       },
       rpc: () => assert.fail("Should not queue without a Gemini key"),
     };
-    await assert.rejects(() => queueAnalysis(db, "owner", { storeName: "店", storeUrl: "https://example.test", selectedSites: [{ id: "tabelog", name: "食べログ", url: "" }] }), /3社のAPIキー/);
+    await assert.rejects(() => queueAnalysis(db, "owner", { storeName: "店", storeUrl: "https://example.test", selectedSites: [{ id: "tabelog", name: "食べログ", url: "" }] }), /OpenAI・GeminiのAPIキー/);
   } finally { restore(); }
 });
 

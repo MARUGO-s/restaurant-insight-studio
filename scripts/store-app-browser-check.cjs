@@ -27,9 +27,19 @@ fs.mkdirSync(out, { recursive: true });
       b.onLoad({ filter: /[/\\]src[/\\]lib[/\\]api\.ts$/ }, () => ({ contents: `
         export async function invoke(payload){
           window.actions.push(payload);
-          const responses={list:{reports:[]},costs:{costs:[]},health:{configured:{openai:true,gemini:true,xai:true}},
+          const responses={list:{reports:[]},costs:{costs:[]},health:{configured:{openai:true,gemini:true,xai:false}},
             active_run:{run:null},list_trash:{reports:[],total:0,nextCursor:null}};
           if(responses[payload.action])return responses[payload.action];
+          if(window.savedTest && payload.action==='analyze') return {runId:'run-saved'};
+          if(window.savedTest && payload.action==='run_status'){
+            const note='Grok Botの保存資料2件を参照。';
+            if(!window.completeSaved) return {status:'failed',socialMode:'saved',progressStage:'checking',
+              jobs:[{key:'social_recent',label:'Grok Botの保存レポート',status:'done',attempts:1,maxAttempts:3,note}]};
+            return {status:'done',socialMode:'saved',report:{id:'report-saved',runId:'run-saved',storeName:'マルゴ 四谷',
+              storeUrl:'https://example.test',createdAt:new Date().toISOString(),report:'保存資料を含むテスト',
+              agents:[{id:'social',provider:'Grok Bot（保存資料）',status:'done',text:'保存済みの投稿',sources:[],savedResearch:[{note}]}],
+              reportSources:[],critiqueSources:[],followups:[]}};
+          }
           throw new Error('合成試験: APIへ送信せず内容を記録しました');
         }`, loader: 'js' }));
     } }],
@@ -103,7 +113,13 @@ fs.mkdirSync(out, { recursive: true });
     const picker = page.getByRole('group', { name: '反証・総合レポートのAI' });
     const models = picker.getByRole('radio');
     const price = picker.locator('.synthesis-price');
+    const paidX = page.getByRole('checkbox', { name: /Grok API/ });
+    assert.equal(await paidX.isChecked(), false);
+    assert.equal(await page.locator('.config-banner').count(), 0, 'no xAI key required in saved mode');
+    assert.match(await page.locator('#social-help').textContent(), /有料のX検索は行いません/);
     assert.equal(await models.count(), 3);
+    assert.equal(await picker.getByRole('radio', { name: /Sol/ }).isChecked(), true);
+    await models.nth(1).press('ArrowLeft');
     assert.equal(await picker.getByRole('radio', { name: /Astra/ }).isChecked(), true);
     assert.match(await price.textContent(), /入力 \$8 · 出力 \$40/);
     await models.nth(0).press('ArrowRight');
@@ -112,7 +128,10 @@ fs.mkdirSync(out, { recursive: true });
     assert.equal(await page.evaluate(() => window.actions.filter(x => x.action === 'analyze').length), 0);
     await mapCheck.click();
     await tabelogCheck.click();
+    await paidX.check();
+    assert.match(await page.locator('.config-banner').textContent(), /xAI/);
     await select('マルゴ グランデ');
+    assert.equal(await paidX.isChecked(), false, 'paid research consent does not carry over to another store');
     assert.equal(await mapCheck.locator('input').isChecked(), false);
     assert.equal(await tabelogCheck.locator('input').isChecked(), false);
     assert.equal(await maps.count(), 0);
@@ -120,6 +139,7 @@ fs.mkdirSync(out, { recursive: true });
     await page.waitForFunction(() => window.actions.some(x => x.action === 'analyze'));
     const offPayload = await page.evaluate(() => window.actions.find(x => x.action === 'analyze'));
     assert.equal(offPayload.synthesisModel, 'gpt-6.2-sol');
+    assert.equal(offPayload.socialMode, 'saved');
     assert.ok(!offPayload.selectedSites.some(x => ['google_maps', 'tabelog'].includes(x.id)));
     await mapCheck.click();
     await tabelogCheck.click();
@@ -135,11 +155,15 @@ fs.mkdirSync(out, { recursive: true });
     await combo.fill('一覧外 合成試験店舗');
     await combo.press('Escape');
     await picker.getByText('Terra', { exact: true }).click();
+    await paidX.check();
+    assert.match(await page.locator('#social-help').textContent(), /今回のみ/);
     assert.match(await price.textContent(), /入力 \$1 · 出力 \$5/);
     await page.locator('form .primary-button').click();
     await page.waitForFunction(() => window.actions.filter(x => x.action === 'analyze').length === 2);
     const payload = await page.evaluate(() => window.actions.filter(x => x.action === 'analyze')[1]);
     assert.equal(payload.synthesisModel, 'gpt-6.1-terra');
+    assert.equal(payload.socialMode, 'paid');
+    assert.equal(await paidX.isChecked(), false, 'failed submission cannot enable another paid request');
     assert.equal(payload.storeName, '一覧外 合成試験店舗');
     assert.equal(payload.storeUrl, 'https://example.test/manual');
     assert.equal(payload.groupName, '保持確認グループ');
@@ -157,12 +181,27 @@ fs.mkdirSync(out, { recursive: true });
       await page.setViewportSize({ width, height: 1000 });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       assert.ok(await picker.evaluate(el => el.scrollWidth <= el.clientWidth));
+      assert.ok(await page.locator('.social-choice').evaluate(el => el.scrollWidth <= el.clientWidth));
       await picker.screenshot({ path: path.join(out, 'model-' + width + '.png') });
       await page.screenshot({ path: path.join(out, `actual-app-${width}.png`), fullPage: true });
     }
+    await page.evaluate(() => { window.savedTest = true; });
+    await page.locator('form .primary-button').click();
+    await page.locator('.run-job .job-note').waitFor();
+    assert.match(await page.locator('.durable-progress').innerText(), /Grok Botの保存資料2件を参照/);
+    assert.match(await page.locator('.durable-progress').innerText(), /過去のX調査記録/);
+    assert.equal(await paidX.isDisabled(), true);
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('restaurantInsightActiveRun:synthetic-store-qa')).socialMode), 'saved');
+    await page.evaluate(() => { window.completeSaved = true; });
+    await page.getByRole('button', { name: '進行状況を再確認' }).click();
+    await page.locator('.saved-social-summary').waitFor();
+    assert.match(await page.locator('.saved-social-summary').innerText(), /Grok Botの保存資料2件を参照/);
+    await page.getByRole('button', { name: '専門AIの調査' }).click();
+    assert.match(await page.locator('.agent-stack').innerText(), /Grok APIによるXの再検索は行っていません/);
+    assert.equal(await page.evaluate(() => window.actions.filter(x => x.action === 'analyze').length), 3);
     assert.deepEqual(errors, []);
     assert.deepEqual(blocked, []);
-    const result = { passed: true, stores: catalog.length, checks: ['actual App initial URLs', '23 store URL triples', 'Maps and Tabelog OFF retained and excluded from payload', 'other inputs retained', 'free input and exact-name typing retain manual URLs', 'mock submission', 'draft retained on error', 'keyboard selection', 'no accidental analysis', 'Astra default, Sol and Terra prices and requests', '320/390/768/1440px bounds'], realBusinessRequests: 0 };
+    const result = { passed: true, stores: catalog.length, checks: ['actual App initial URLs', '23 store URL triples', 'Maps and Tabelog OFF retained and excluded from payload', 'other inputs retained', 'free input and exact-name typing retain manual URLs', 'mock submission', 'draft retained on error', 'keyboard selection', 'no accidental analysis', 'Sol default, Astra and Terra prices and requests, saved social by default, paid X for one request only', '320/390/768/1440px bounds', 'saved source progress, resume and report'], realBusinessRequests: 0 };
     fs.writeFileSync(path.join(out, 'actual-app-result.json'), JSON.stringify(result, null, 2));
     console.log(JSON.stringify(result));
   } finally {

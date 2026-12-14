@@ -371,3 +371,20 @@ html{scroll-behavior:smooth;scroll-padding-top:100px}body{min-width:320px}.app-s
 .synthesis-price b { color: #354b3d; white-space: nowrap; }
 .synthesis-picker p { margin: 6px 0 0; color: #677568; font-size: 11px; line-height: 1.65; }
 .report-model { font-size: 12px; font-weight: 600; color: #526755; }
+
+.form-panel .social-choice { margin: 6px 0 18px; padding: 12px; border-radius: 8px; background: #f5f8f4; }
+.form-panel .social-choice.paid { background: #fff6ec; }
+.form-panel .social-choice label {
+  display: flex; gap: 9px; margin: 0; align-items: flex-start;
+  color: #354b3d; font-size: 12px; line-height: 1.6; cursor: pointer;
+}
+.form-panel .social-choice input[type="checkbox"] {
+  flex: 0 0 16px; width: 16px; height: 16px; margin: 2px 0 0; padding: 0;
+  accent-color: #375e42; cursor: inherit; box-shadow: none;
+}
+.form-panel .social-choice label:has(input:disabled) { cursor: default; }
+.form-panel .social-choice p { margin: 7px 0 0; color: #526755; font-size: 11px; line-height: 1.7; }
+.form-panel .social-choice.paid p { color: #87461d; }
+.run-job .job-note { color: #50654e; }
+.saved-social-summary { background: #f2f6f1; border-radius: 8px; padding: 13px 18px; }
+.saved-social-summary p { margin: 0; font-size: 12px; line-height: 1.8; color: #485d4a; }

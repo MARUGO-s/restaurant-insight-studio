@@ -298,7 +298,11 @@ function GourmetProductReferences({ text, report }: { text: string; report: Repo
     <ReviewedInventory products={products.map(forTable)} originals={originals.map(forTable)}/>
   </details>;
 }
-export function SpecialistResearch({ text, sources = [], agentId, reportText, error }: { text: string; sources?: string[]; agentId: string; reportText: string; error?: string }) {
+export function isSavedSocial(agent: { id: string; provider: string }) {
+  return agent.id === "social" && agent.provider === "Grok Bot（保存資料）";
+}
+
+export function SpecialistResearch({ text, sources = [], agentId, reportText, error, savedSocial = false }: { savedSocial?: boolean; text: string; sources?: string[]; agentId: string; reportText: string; error?: string }) {
   const recorded = new Set(sources);
   const visibleText = text.replace(proseUrl,
     url => recorded.has(url) ? url : "〔出典未確認〕");
@@ -306,8 +310,13 @@ export function SpecialistResearch({ text, sources = [], agentId, reportText, er
   const reviews = report?.claimReviews?.filter((review) => review.agentId === agentId) || [];
   const decisions: Record<string, string> = { supported: "統合時に採用", conditional: "条件付きで採用", unverified: "未確認", rejected: "採用せず" };
   return <>
-    <h3>専門AIの原調査（未検証の主張を含む）</h3>
-    <p className="report-reading-note"><b>API応答取得≠全主張検証</b>。以下の原文には、誤りや未検証の主張が含まれる可能性があります。</p>
+    {savedSocial ? <>
+      <h3>保存資料の確認結果（未検証の主張を含む）</h3>
+      <p className="report-reading-note">今回、Grok APIによるXの再検索は行っていません。資料ごとに対象期間が異なるため、過去の投稿と現在の状況を区別してください。</p>
+    </> : <>
+      <h3>専門AIの原調査（未検証の主張を含む）</h3>
+      <p className="report-reading-note"><b>API応答取得≠全主張検証</b>。以下の原文には、誤りや未検証の主張が含まれる可能性があります。</p>
+    </>}
     {reviews.length ? <section className="report-coverage"><h4>統合時の主張別の採否</h4><p className="report-reading-note">「統合時に採用」は統合担当の判断であり、原資料との意味の一致を保証するものではありません。記録のない主張の採否は推測しません。</p><div className="coverage-list">{reviews.map((review,index) =>
       <RecordedInlineUrls.Provider key={index} value={new Set([...sources, ...review.sources])}>
         <article className="coverage-item"><header><h4><LinkedText text={review.claim}/></h4><span>{decisions[review.decision] || "未確認（採否区分不明）"}</span></header><RichBody text={review.reason || "採否の理由は記録されていません。"}/><SourceLinks sources={review.sources}/></article>
@@ -315,7 +324,8 @@ export function SpecialistResearch({ text, sources = [], agentId, reportText, er
     )}</div></section> : <p className="report-reading-note">この担当の主張別の採否記録はありません。原文は検証済みとは扱わず、統合での採用・棄却も推測しません。</p>}
     {error && <p className="agent-error">{error}</p>}
     {agentId === "gourmet" && <GourmetProductReferences text={text} report={report}/>}
-    <section><h4>原調査の全文（未検証の主張を含む）</h4>{visibleText !== text && <p className="muted">取得記録のないリンクは「出典未確認」と表示しています。</p>}<RecordedInlineUrls.Provider value={recorded}><TextPanel text={visibleText}/></RecordedInlineUrls.Provider></section>
+    {savedSocial && !text ? <p>この店舗で参照できる保存資料がないため、Xの投稿内容や件数は未確認です。</p> :
+    <section><h4>{savedSocial ? "保存資料の参照範囲と内容" : "原調査の全文（未検証の主張を含む）"}</h4>{visibleText !== text && <p className="muted">取得記録のないリンクは「出典未確認」と表示しています。</p>}<RecordedInlineUrls.Provider value={recorded}><TextPanel text={visibleText}/></RecordedInlineUrls.Provider></section>}
   </>;
 }
 const confidenceLabels: Record<string, string> = { confirmed: "公開情報で確認", inferred: "改善仮説", unverified: "要確認" };

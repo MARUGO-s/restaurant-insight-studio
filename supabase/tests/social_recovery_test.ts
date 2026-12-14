@@ -16,7 +16,7 @@ const completed = {
 
 function worker(interrupted = false) {
   const started = new Date(Date.now() - 30_000);
-  const run = { id: "run", user_id: "owner", started_at: started.toISOString(), input: { ...qualityInput, groupName: "" } };
+  const run = { id: "run", user_id: "owner", started_at: started.toISOString(), input: { ...qualityInput, groupName: "", socialMode: "paid" } };
   const job = { id: "recent-job", job_key: "social_recent" as const, max_attempts: 3, lease_token: "lease" };
   const scope = { user_id: run.user_id, run_id: run.id, job_id: job.id, operation: job.job_key, provider: "xAI" };
   const plan = planSocialResearch(run.input, run.user_id, job.job_key, started);
