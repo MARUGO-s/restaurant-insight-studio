@@ -376,13 +376,20 @@ export function IntegratedReport({ text }: { text: string }) {
   const reviewedInventory = report.originalProductInventory !== undefined || products.some((product) => product.reviewStatus !== undefined);
   const inventory = reviewedInventory ? <ReviewedInventory products={products} originals={report.originalProductInventory}/> : products.length ? <ProductInventory products={products}/> : null;
   const inventoryTable = inventory && <ProductNames.Provider value={null}>{inventory}</ProductNames.Provider>;
-  const names = new Map(products.map((product) => [product.id?.normalize("NFKC") ?? "", product.name.trim()]));
+  const names = new Map(products.map((product) => [product.id?.normalize("NFKC") ?? "",
+    product.reviewStatus === "unverified" ? "未確認" : product.reviewStatus === "rejected" ? "不採用" : product.name.trim()]));
+  const noticeTitle = "補足出典の確認範囲";
+  const firstLimitation = report.limitations?.[0];
   const productSectionIndex = detailSections.findIndex((section) => /コース|メニュー|料金/.test(section.title));
   return <ProductNames.Provider value={names}><div className="integrated-report report-document">
     {(!report.qualityVersion || report.qualityVersion < 2) && <p className="report-version-note">このレポートは保存時の内容を表示しています。調査範囲・根拠区分・実行手順を詳しく整理する新しい形式は、次の解析から適用されます。</p>}
     {!!report.merge && <p className="report-reading-note">保存されたレポート{report.merge.sourceReportIds?.length ? `${report.merge.sourceReportIds.length}件` : ""}を突き合わせ、アプリの標準構成で1本にまとめた統合版です。</p>}
     {!!report.referenceFiles?.length && <details className="reference-used"><summary>参照したファイル（{report.referenceFiles.length}件）</summary><ul>{report.referenceFiles.map((file, index) => <li key={file.id || `${file.title}-${index}`}>{file.title}{file.category ? `（${file.category === "ng_words" ? "NGワード" : file.category === "recommended_words" ? "推奨ワード" : file.category === "site_improvement" ? "サイト改善" : file.category === "other" ? "その他" : file.category}）` : ""}{file.truncated ? " ・一部省略" : ""}</li>)}</ul></details>}
     <section className="report-summary"><span className="panel-kicker">EXECUTIVE SUMMARY</span><h3><ProductText text={report.overallAssessment || "総合評価"}/></h3><RichBody text={report.keyMessage || ""}/></section>
+    {firstLimitation?.startsWith(noticeTitle) && <aside className="report-limitations">
+      <h3>{noticeTitle}</h3>
+      <div className="report-prose"><ProductText text={firstLimitation.slice(noticeTitle.length).replace(/^[：:\s]+/, "")}/></div>
+    </aside>}
     <nav className="report-reading-nav" aria-label="レポートの読み進め方">{!!report.keyFindings.length && <a href="#report-findings">課題と根拠を見る <span>↓</span></a>}{!!actions.length && <a href="#report-actions">実行手順を見る <span>↓</span></a>}{!!report.researchCoverage?.length && <a href="#report-coverage">調査範囲を確かめる <span>↓</span></a>}{!!detailSections.length && <a href="#report-details">詳細な分析を読む <span>↓</span></a>}</nav>
     {!!firstActions.length && <section className="report-priorities"><div className="report-section-heading"><h3>{storeActions.length >= 3 ? "まず取り組む3項目" : "まず取り組むこと"}</h3></div><p className="report-reading-note">担当・時期・目標は実施案です。店舗で確認してから着手してください。</p><ol>{firstActions.map(({ action, index }) => <li key={index}><span className={`priority-tag priority-${action.priority}`}>{action.priority || index + 1}</span><a href={`#report-action-${index}`}><b><ProductText text={action.action}/></b><span><ProductText text={[priorityLabels[action.priority || ""], action.timing].filter(Boolean).join(" · ")}/></span></a><span aria-hidden="true">↓</span></li>)}</ol>{storeActions.length > 3 && <a className="all-actions-link" href="#report-actions-store">すべての施策と実行手順を見る（{storeActions.length}件） <span aria-hidden="true">↓</span></a>}</section>}
     {!!report.keyFindings.length && <div id="report-findings">{scopeGroups.map((group) => {

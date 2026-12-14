@@ -1208,3 +1208,52 @@ Deno.test("only completed search receipts survive intermediate polls of the same
     });
   }
 });
+
+Deno.test("a missing secondary menu URL cannot force another generation on any selectable model", async t => {
+  for (const model of [synthesisModel, "gpt-6.2-sol", historicalModel]) await t.step(model, async () => {
+    const root = "https://r.gnavi.co.jp/abcd12345678/", menu = root + "menu1/";
+    const extra = "https://g123456.gorp.jp/";
+    const input = { ...qualityInput, synthesisModel: model,
+      selectedSites: [...qualityInput.selectedSites, { id: "gurunavi", name: "ぐるなび", url: root }] };
+    const jobs = structuredClone(research);
+    jobs[1].output.toolSources = [root];
+    jobs[1].output.menuInventory = ["昼", "夜"].map((name,i) => ({ name, id: "M"+(i+1), site: "ぐるなび",
+      price: "6,000円", conditions: "前日まで", source: root }));
+    const doc = withIntegrityReviews(qualityReport(), [market, gourmet, social]);
+    doc.webSources = { W1: menu, W2: extra };
+    doc.productReviews = ["M1","M2"].map(id => [id,"corrected","時間を確認。",["W2","W1"],{ source: "W1" }]);
+    doc.detailSections[3].sources = ["W1","W2"];
+    doc.researchCoverage.push({ ...doc.researchCoverage[0], targetId:"gurunavi", site:"ぐるなび", sources:[root,"W1","W2"] });
+    const text = JSON.stringify({ critique: "現行の予約条件は要確認。", report: doc });
+    const d = fakeDatabase([],jobs,input);
+    const requests: string[] = [];
+    await withProvider(async (url, init) => {
+      requests.push(init?.method === "POST" ? "POST" : String(url));
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        assert.equal(body.model, model);
+        assert.equal(body.reasoning.effort, "medium");
+        return Response.json({ ...await providerSegment(responseId,"completed",text,menu).json(), model });
+      }
+      assert.equal(d.saved.officialStoreCheck.page,null);
+      return new Response(null,{status:503});
+    }, async () => {
+      await d.execute(1);
+      const costs = structuredClone(d.costs);
+      assert.equal(costs.length,1);
+      assert.equal(d.saved.synthesisDraft.text,text);
+      assert.ok(d.saved.report_row);
+      const first = JSON.parse(d.saved.report_row.report);
+      assert.deepEqual(first.qualityGate.supplementarySources.productIds,["M1","M2"]);
+      assert.equal(first.qualityGate.model,model);
+      assert.equal(first.qualityGate.supplementarySources.additionalGenerations,0);
+      assert.ok(!d.saved.report_row.report_sources.includes(extra));
+      assert.ok(d.saved.report_row.report_sources.includes(menu));
+      await d.execute(2);
+      assert.deepEqual(requests,["POST",extra]);
+      assert.deepEqual(d.costs,costs);
+      assert.equal(d.saved.synthesisDraft.text,text);
+      assert.equal(d.calls.filter(c=>c.name==="restaurant_insight_finish_job").at(-1)?.args.p_error,null);
+    });
+  });
+});

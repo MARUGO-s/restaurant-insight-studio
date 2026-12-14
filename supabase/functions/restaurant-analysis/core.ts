@@ -1,6 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2.116.0";
 import { type Baseline, type ResearchPlan, type ReuseInfo, type SocialScope, researchKey, socialMatch, planSocialResearch, deltaInstructions, parseDelta, mergeDelta, reuseInfo, updateSummary } from "./social-reuse.ts";
 import { recoverUnreadCoverageLinks } from "./source-recovery.ts";
+import { checkOfficialStore, separateSupplementarySources } from "./supplementary-sources.ts";
 import { validateReportIntegrity } from "./report-integrity.ts";
 import { referenceChecks, sameDayReview, type PriorLookup } from "./reference-evidence.ts";
 import { restoreSourceQuotes } from "./projected-sources.ts";
@@ -1101,7 +1102,7 @@ actionPlanはfindingIdsで課題と結び、owner（担当役割案）、steps�
 上記10章のidを必ず含める。情報がない章も欠落させず、調査範囲・未確認の理由・次に確認する方法を明記する。columns/rowsで掲載監査、取得済み全コース、競合比較、実施・測定計画を整理する。sourcesには下の出典URL台帳または今回のWeb検索で実際に取得した出典だけを使う。取得に失敗した個別口コミや再確認用URLはsourcesに入れず、失敗した経緯をlimitationへ書く。トップページの口コミ抜粋だけを読んだ場合、その取得済みトップページを出典とし、未読の個別口コミURLで置き換えない。未取得の媒体行はsources=[]でよく、scopeとlimitationに取得方法・制約を記す。URL・投稿日・確認日の推測や架空の例示URLは書かない。
 【必須の構造化審査】新規レポートは以下を省略できない。report.claimReviewsに全専門担当の主要な事実・因果・媒体同定・不利益の主張を1主張ずつ審査し、根拠不足の断定も漏らさず記録する。各行は[引用,"decision",理由,出典配列]。理由には個別に支持証拠・反証と採否の根拠を残す。引用は専門ノートの Q番号: 直後の一文全体（句点等または行末まで）${tableQuotes ? "または番号を振った表のセル全体（次の縦棒まで、前後の空白を除く）" : ""}が審査する一主張と一致するときだけ "Q番号" を指定。サーバーが担当と逐語原文を復元する。${lines.size ? "URLを含む行にL番号（例 L2_7）があれば、その行全体が一主張のときは書き写さず引用欄にその番号を指定。〔出典未確認〕を含む行はsupportedにせず、留保を明記する。" : ""}番号は出典ではない。同じ担当の同じ引用箇所は一度だけ審査し、複数の根拠を出典配列にまとめる。別媒体に同じ文がある場合は媒体ごとのQ番号を使う。複数の主張がある文は分け、文の一部・${tableQuotes ? "番号のない表や箇所" : "表・番号のない箇所"}も省略せず、引用を["agentId","claim"]（担当idとその担当のノートの連続した原文。Markdownの**等の記号・空白も保持。付加した番号や出典IDは含めない）にする。URLを伏せた箇所やSRC番号をまたぐ場合は、意味を変えない連続した原文部分を引用し、伏せたURLは推測せず未確認とする。decisionはsupported/conditional/unverified/rejected。出典配列は実際に取得した個別出典を指定。supportedとconditionalには根拠URLが必要だが、URLの存在だけでは原資料との意味一致を保証しない。実際の原文が当該主張を支持するかを点検し、検索断片・母数不足・古い情報は留保する。conditionalは条件・追加確認を示し仮説としてのみ採用、unverifiedは未確認、rejectedは不採用。未確認・棄却した『注文が通りにくい』『予約で離脱しやすい』等を要点や本文で再び事実として断定しない。専門調査自体は原文保持するため、統合本文での注意だけで済ませずclaimReviewsにも記載する。
 keyFindingsとactionPlanのscopeは必須でstore/research/verificationのいずれか。調査URLの修正・媒体取り違え・旧調査データの差分整理はresearch、店舗側の運用・因果の未確認事項を確かめる仕事はverification、確認した根拠に基づく店舗改善はstore。researchを店舗の優先改善トップ3に混ぜない。findingIdsで参照する課題と施策のscopeは一致させ、分類が混ざる施策は分割する。
-report.productReviewsは取得済み商品台帳のid全件について1件ずつ、未知id・欠落・重複なしで記録する。各行は[id,status,個別の具体的審査理由,出典配列]。全項目を照合し、confirmedは原情報を採用、unverifiedは未確認、rejectedは不採用。statusが"corrected"のときだけ5番目に訂正した項目のオブジェクトを追加。name/price/conditions/site/sourceの変更分を完全な値で指定し、原本と同じ項目はサーバーが復元する。confirmed/correctedは採用するsourceを必ず出典配列に含める。gorp.jpのURLを『Google マップ（gorp.jp連携）』と扱わず、ページ実体に合う媒体名へ訂正する。未確認・棄却品は確定商品として本文に採用しない。productInventoryはサーバーが審査から作る表示用台帳、originalProductInventoryはサーバーがraw全件をそのまま保全する台帳であり、モデルは両者を出力しない。本文・表にも同じ訂正を反映し、元の誤媒体名を残さない。
+report.productReviewsは取得済み商品台帳のid全件について1件ずつ、未知id・欠落・重複なしで記録する。各行は[id,status,個別の具体的審査理由,出典配列]。全項目を照合し、confirmedは原情報を採用、unverifiedは未確認、rejectedは不採用。statusが"corrected"のときだけ5番目に訂正した項目のオブジェクトを追加。name/price/conditions/site/sourceの変更分を完全な値で指定し、原本と同じ項目はサーバーが復元する。confirmed/correctedは採用するsourceを必ず出典配列に含める。商品名・価格・条件を直接確認した主なページを指定し、補足リンクは実際に取得したものだけを追加する。元のsourceが〔出典未確認〕なら、別の取得済みページで確認してcorrectedにsourceを明記するか、unverifiedとして出典配列を空にする。gorp.jpのURLを『Google マップ（gorp.jp連携）』と扱わず、ページ実体に合う媒体名へ訂正する。未確認・棄却品は確定商品として本文に採用しない。productInventoryはサーバーが審査から作る表示用台帳、originalProductInventoryはサーバーがraw全件をそのまま保全する台帳であり、モデルは両者を出力しない。本文・表にも同じ訂正を反映し、元の誤媒体名を残さない。
 【KPIと検証手順の整合】同じ指標はactionPlan.metricと測定章で名称・式・分子/分母の単位・母集団・期間を一致させる。条件確認率を定義するなら『必須条件をすべて確認済みの商品数÷対象商品数』等と定義し、確認済み商品数を途中から条件欄確認数に置き換えない。欄数÷商品数は欄/商品という別の平均指標で、商品単位の達成率ではない。売上÷客数のような正当な異単位の指標は目的と単位を明示して使える。基準値は未提供なら未取得とする。成立前に中止する予約導線チェックでは完了メール・完了画面は検証できない。成立前までの無送信確認と成立後の確認は別施策へ分け、後者は店舗の事前許可・テスト枠・費用確認・取消/後片付け・担当を明示する。実予約や決済を無断で実行する指示は禁止。
 【施策比較】現状維持・既存商品の整理/掲載修正・新設/追加施策から妥当な代替案を比較し、根拠・期待効果（仮説）・工数・リスク・必要な前提・制約適合・見送り理由をexecutionまたはfocus章の表へ残す。事前のresearchFocusに予算・運用・割引等の制約があればその条件で比較し、ない制約を創作しない。効果不明の案を成果保証で順位付けしない。
 【出力】整形用の空白・改行・コード囲みなしの1行のJSON。本文の段落は文字列中の\\nで区切る。内容・根拠・反証・個別理由は省略しない。次の構造を厳守する。keyFindingsは要点5〜8件が目安で、詳細な課題は本文に残す。actionPlanは実行単位ごとに具体化する。detailsを短い要約で代用しない。〔出典未確認〕を引用しない。列名と各行のセル数を揃える。severityはhigh/medium/lowのいずれか、priorityはP0/P1/P2のいずれかにする。
@@ -1344,18 +1345,44 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
     }
     observedSources.push(page.url);
   }
+  // Independent of prior one-shot lookups (including old saved drafts).
+  const official = integrated.requiredReportVersion === 3 && checkpoint && missing.length
+    ? await checkOfficialStore(input, unrecorded, observedSources,
+      { originalHash, costId: integrated.costId, responseId: integrated.responseId }, savedOutput.officialStoreCheck, checkpoint)
+    : null;
+  if (official) {
+    observedSources.push(official.url);
+    const notice = "ぐるなび系列の店舗ページは原稿生成後に店名・店舗リンク・掲載本文を照合しました。生成時の閲覧状況や現在の販売可否を保証するものではありません。";
+    (report.limitations as string[]).push(notice);
+    if (Array.isArray(report.researchCoverage)) {
+      const coverage = report.researchCoverage.find(r => r.targetId === "gurunavi" && r.sources.includes(official.url));
+      if (coverage?.limitation?.trim()) coverage.limitation = notice + " " + coverage.limitation;
+    }
+  }
+
+  const known = new Set(observedSources.map(canonicalSource));
+  const recorded = (url: string) => known.has(canonicalSource(url));
+  // A supplemental link cannot invalidate an independently traced product.
+  // Only adjust server-pinned, metered v3 reports. Do not alter the saved text,
+  // raw product rows, quotations or the primary URL chosen by the reviewer.
+  const supplementary = integrated.requiredReportVersion === 3 && integrated.costId && integrated.responseId
+    && unrecorded.some(url => !recorded(url))
+    && JSON.stringify(index) === JSON.stringify(savedOutput.sourceIndex)
+    && savedOutput.reviewIndexHash === await reviewIndexHash(agents, true)
+    ? separateSupplementarySources(report, agents.flatMap(a => a.menuInventory ?? []), recorded, canonicalSource)
+    : null;
+  if (supplementary) report = supplementary.report;
   let reviewedInventory: ReturnType<typeof validateReportIntegrity> | undefined;
   const quotationRecovery = integrated.requiredReportVersion === 3 ? recoverClaimQuotations(report, agents) : undefined;
   if (quotationRecovery) report = quotationRecovery.report;
   const masked = integrated.requiredReportVersion === 3 ? await maskedClaimOriginals(report, agents, index, savedOutput) : new Map<number, string>();
   const checkIntegrity = () => {
     if (integrated.requiredReportVersion !== 3) return undefined;
-    const known = new Set(observedSources.map(canonicalSource));
     try {
       return validateReportIntegrity(report, agents, sources => Array.isArray(sources) && sources.every(source =>
         typeof source === "string" && sourceUrls("", [source]).length === 1 && known.has(canonicalSource(source))), masked, quoteRefs, canonicalSource);
     } catch (error) {
-      const unresolved = cited.filter(url => !known.has(canonicalSource(url)));
+      const unresolved = sourceUrls(critique, reportSourceUrls(report)).filter(url => !recorded(url));
       const hp = unresolved.filter(url => /^https:\/\/www\.hotpepper\.jp\/strJ\d{9}\/course_cno/.test(url));
       const hint = hp.length ? `ホットペッパーのコース詳細${hp.length}件を取得記録と照合できませんでした。 `
         : unresolved.length ? `出典${unresolved.length}件を取得記録と照合できませんでした。確認済みのページへの再アクセスや自動再生成は行いません。 ` : "";
@@ -1384,6 +1411,9 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   if (references.length) qualityGate.referenceChecks = { version: 1, additionalGenerations: 0,
     pages: references.filter(p => observedSources.includes(p.url)).map(p => p.kind === "prior_review" ? p :
       { url: p.url, kind: p.kind, retrievedAt: p.retrievedAt, title: p.title }) };
+  if (official) qualityGate.gnaviOfficial = { url: official.url, root: official.root, title: official.title,
+    retrievedAt: official.retrievedAt, additionalGenerations: 0 };
+  if (supplementary) qualityGate.supplementarySources = supplementary.audit;
   if (quoteRefs.size) qualityGate.quoteRefs = Object.fromEntries(quoteRefs);
   if (restoredSourceQuotes.length) qualityGate.restoredSourceQuotes = { indices: restoredSourceQuotes, additionalGenerations: 0 };
   if (masked.size) qualityGate.maskedClaimReviews = { version: 1, indices: [...masked.keys()], additionalGenerations: 0 };
@@ -1402,19 +1432,23 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   if (courseDetailVerification.length) qualityGate.courseDetailVerification = {
     pages: courseDetailVerification.map(({ text: _text, ...receipt }) => receipt), additionalGenerations: 0,
   };
-  const sourceRecovery = { version: 1, status: corrections || references.length || publicPages.length || courseDetailVerification.length || hpPages.length || planAliases.length ? "recovered" : "unchanged", originalSha256: originalHash,
+  const sourceRecovery = { version: 1, status: supplementary || official || corrections || references.length || publicPages.length || courseDetailVerification.length || hpPages.length || planAliases.length ? "recovered" : "unchanged", originalSha256: originalHash,
     costId: integrated.costId, additionalGenerations: 0, corrections: corrections?.corrections ?? [], checkedAt: qualityGate.checkedAt };
   if (corrections) qualityGate.sourceRecovery = { version: 1, correctedLinks: corrections.corrections.length, contentPreserved: true, additionalGenerations: 0 };
   const productInventory = reviewedInventory?.productInventory ?? agents.flatMap(agent => agent.menuInventory ?? []);
   const citedSources = sourceUrls(critique, reportSourceUrls(report));
-  const knownSources = new Set(observedSources.map(canonicalSource));
+  if (supplementary && reviewedInventory) {
+    for (const item of reviewedInventory.productInventory) {
+      if (["unverified", "rejected"].includes(item.reviewStatus) && !recorded(item.source)) item.source = "";
+    }
+  }
   return { synthesisDraft: integrated, synthesisComplete: true,
     sourceRecovery: { ...sourceRecovery, ...(courseDetailVerification.length ? { courseDetailVerification } : {}) },
     report_row: { store_name: storeName, store_url: storeUrl, group_name: groupName, selected_sites: selectedSites,
     agents: agents.map(agent => ({ ...agent, sources: agentSourceUrls(agent),
       ...(agent.directPages ? { directPages: directPageReceipts(agent.directPages) } : {}) })),
-    critique, critique_sources: sourceUrls(critique).filter(url => knownSources.has(canonicalSource(url))), report: JSON.stringify(reportWithResearchFocus({ ...report, qualityGate, productInventory, ...(reviewedInventory ? { originalProductInventory: reviewedInventory.originalProductInventory } : {}), ...(Array.isArray(input.referenceFilesUsed) && input.referenceFilesUsed.length ? { referenceFiles: input.referenceFilesUsed } : {}) }, input.researchFocus)),
-    report_sources: sourceUrls("", [...citedSources, ...productInventory.map(item => item.source)].filter(url => knownSources.has(canonicalSource(url)))),
+    critique, critique_sources: sourceUrls(critique).filter(recorded), report: JSON.stringify(reportWithResearchFocus({ ...report, qualityGate, productInventory, ...(reviewedInventory ? { originalProductInventory: reviewedInventory.originalProductInventory } : {}), ...(Array.isArray(input.referenceFilesUsed) && input.referenceFilesUsed.length ? { referenceFiles: input.referenceFilesUsed } : {}) }, input.researchFocus)),
+    report_sources: sourceUrls("", [...citedSources, ...productInventory.map(item => item.source)].filter(recorded)),
   } };
 }
 const OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
@@ -2008,7 +2042,12 @@ async function queueAnalysis(db: any, userId: string, input: any) {
 // Present one reason per category. Keep the complete diagnostics on the private
 // job checkpoint for inspection, including the original review indices.
 export function reviewStatusMessage(value?: string | null) {
-  if (!value?.includes("claimReviews[") || !value.includes("保存済みの統合応答")) return value ?? undefined;
+  if (!value?.includes("保存済みの統合応答")) return value ?? undefined;
+  const productIssues = [...value.matchAll(/productReviews\[(M\d+)\]\.sources:/g)];
+  if (!value.includes("claimReviews[") && productIssues.length) {
+    const ids = [...new Set(productIssues.map(m => m[1]))];
+    return `総合レポートの原稿を保存しました。商品${ids.slice(0, 5).join("・")}${ids.length > 5 ? "ほか" : ""}の出典を照合できませんでした。追加のAI生成は停止しています。`;
+  }
   const issues = [...value.matchAll(/claimReviews\[\d+\]\.(sources|claim|reason|decision|agentId):\s*([^\n]*?)(?=claimReviews\[|\n|$)/g)];
   if (!issues.length) return value;
   const categories = new Set<string>(issues.map(([, field, reason]) => field === "sources" ? "出典の照合" :

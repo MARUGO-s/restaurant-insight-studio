@@ -479,6 +479,96 @@ const linkedStores = [
 ];
 type LinkedTarget = { parentUrl: string; url: string; expectedName?: string };
 const compactShopName = (s: string) => s.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+
+type GorpTarget = { url: string; root: string; name: string };
+type GorpPage = { url: string; root: string; kind: "gnavi_official"; text: string; title: string; retrievedAt: string };
+const gnaviRoot = /^https:\/\/r\.gnavi\.co\.jp\/[a-z0-9]{12}\/$/;
+const gorpHome = /^https:\/\/(?=[a-z0-9]*\d)[a-z0-9]{1,63}\.gorp\.jp\/$/;
+
+export function gorpTarget(input: { storeName: string; selectedSites: { id: string; url: string }[] },
+  missing: string[], observed: string[]): GorpTarget | null {
+  if (!Array.isArray(input.selectedSites) || typeof input.storeName !== "string") return null;
+  const sites = input.selectedSites.filter(s => s.id === "gurunavi");
+  const root = sites[0]?.url, name = compactShopName(input.storeName);
+  if (sites.length !== 1 || !name || typeof root !== "string" || !gnaviRoot.test(root) || !observed.includes(root)) return null;
+  const candidates = new Set(missing.filter(url => typeof url === "string" && gorpHome.test(url)
+    && !observed.includes(url) && !observed.includes(url.slice(0, -1))));
+  if (candidates.size !== 1) return null;
+  const [url] = candidates;
+  return { url, root, name };
+}
+
+// Only compare storefront links. Do not follow them or treat URLs in prose,
+// image paths, embedded scripts or a matching subdomain as store identity.
+function gnaviHomeLink(value: unknown, root: string) {
+  if (typeof value !== "string") return false;
+  const link = value.startsWith("//") ? "https:" + value : value;
+  return link === root || link === root.slice(0, -1);
+}
+
+// The official storefront can serve its page model as JSON. Require both the
+// booking link and the Restaurant identity, then keep just visible menu data.
+function gorpJsonBody(raw: string, { url, root, name }: GorpTarget) {
+  const page = JSON.parse(raw);
+  const graph = JSON.parse(page.data_attribute.json_ld)["@graph"];
+  const shops = graph.filter((node: { "@type": string }) => node["@type"] === "Restaurant");
+  const shop = shops[0];
+  if (shops.length !== 1 || shop.url !== url || page.meta.og_url !== url || page.footer.url !== url
+    || page.footer.is_preview !== false || !gnaviHomeLink(page.reserve_calendar.shoptop_url, root)
+    || !Array.isArray(shop.sameAs) || shop.sameAs.length !== 1 || !gnaviHomeLink(shop.sameAs[0], root)
+    || [shop.name, page.meta.og_site_name, page.header.shop_name, page.footer.shop_name, page.main_visual?.shop_name ?? shop.name]
+      .some(value => typeof value !== "string" || compactShopName(value) !== name)) return null;
+  const lines: string[] = [];
+  for (const section of [page.menu?.recommend, page.menu?.ranking]) {
+    if (!Array.isArray(section?.list)) continue;
+    for (const item of section.list) {
+      if (typeof item?.name !== "string" || !item.name.trim() || typeof item.price !== "string" || !item.price.trim()) continue;
+      lines.push([item.name, item.price, item.price_option].filter(v => typeof v === "string" && v).join(" "));
+    }
+  }
+  if (!lines.length) return null;
+  if (typeof page.information?.regular_open === "string") lines.push(page.information.regular_open);
+  return { title: page.meta.title, text: lines.join("\n") };
+}
+
+function gorpHtmlBody(raw: string, { url, root, name }: GorpTarget) {
+  const $ = load(raw);
+  $("script,style,noscript,template,iframe,[hidden]").remove();
+  const ids = $('link[rel="canonical"],meta[property="og:url"]').toArray();
+  const names = $('h1,meta[property="og:site_name"]').toArray();
+  const stores = $("body a[href]").toArray().map(el => $(el).attr("href")!)
+    .filter(href => /^(?:https:)?\/\/r\.gnavi\.co\.jp\/[a-z0-9]{12}\/?$/.test(href));
+  if (!ids.length || ids.some(el => $(el).attr($(el).is("link") ? "href" : "content") !== url)
+    || !names.length || names.some(el => compactShopName($(el).is("h1") ? $(el).text() : $(el).attr("content") ?? "") !== name)
+    || $("title").length !== 1 || $("base[href],meta[http-equiv=refresh i]").length
+    || !stores.length || stores.some(href => !gnaviHomeLink(href, root))) return null;
+  $("nav,footer,header").remove();
+  return { title: $("title").text().trim(), text: $("body").text().replace(/\s+/g, " ").trim() };
+}
+
+export async function verifyGorpPage(target: GorpTarget): Promise<GorpPage | null> {
+  try {
+    const { url, root, name } = target;
+    if (typeof url !== "string" || !gorpHome.test(url) || typeof root !== "string" || !gnaviRoot.test(root)
+      || !name || compactShopName(name) !== name) return null;
+    const response = await fetch(url, { method: "GET", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8000) });
+    const type = response.headers.get("content-type") ?? "";
+    const mime = type.split(";")[0].trim().toLowerCase();
+    if (response.status !== 200 || response.redirected || (response.url && response.url !== url)
+      || !["application/json", "text/html"].includes(mime)) {
+      discardBody(response);
+      return null;
+    }
+    const raw = await readBoundedText(response, type, 1024 * 1024);
+    const page = mime === "application/json" ? gorpJsonBody(raw, target) : gorpHtmlBody(raw, target);
+    if (!page || typeof page.title !== "string" || page.text.trim().length < 100
+      || /404|見つかりません|access denied|not found|captcha|just a moment|ログインが必要/i.test(page.title)) return null;
+    const title = compactShopName(page.title);
+    if (!title.startsWith(name) || !/^(?:$|[-–—|(])/.test(title.slice(name.length))) return null;
+    return { url, root, kind: "gnavi_official", text: page.text.slice(0, 4000), title: page.title, retrievedAt: new Date().toISOString() };
+  } catch { return null; }
+}
+
 export function linkedPageTargets(missing: string[], observed: string[], selectedSites: { id: string; url: string }[], storeName: string) {
   const known = new Set(observed);
   const targets: LinkedTarget[] = [];

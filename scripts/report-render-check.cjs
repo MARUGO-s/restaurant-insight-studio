@@ -382,6 +382,29 @@ assert(sharedHtml.includes('閲覧用ビストロ &lt;script&gt;')&&sharedHtml.i
 assert(sharedHtml.includes(`<p>M2（${breadCourse}）・M４（${pairingCourse}）の承認原稿`));
 assert(sharedHtml.includes('href="https://example.com/courses/M4"')&&sharedHtml.includes('href="#report-details"'));
 for(const label of ['ログイン','API料金','ゴミ箱','専門AIの原調査','訂正前の名称',referenceSummary]) assert(!sharedHtml.includes(label),label);
+// Both readers see this specific source limitation immediately after the summary.
+const sourceNotice='補足出典の確認範囲：補足ページ1件は照合できませんでした。';
+const limited={...sharedFixture,limitations:[sourceNotice,'日別の予約数は未提供。'],
+  keyMessage:'**M3**とＭ５を確認する。M2とM4は掲載済み。',productInventory:[
+    ...sharedFixture.productInventory,
+    {...reviewed.productInventory[2],id:'M3'}, {...reviewed.productInventory[3],id:'M5'},
+  ]};
+const limitedShare=render(SharedReportDocument,{data:{storeName:'検証店',createdAt:'2026-11-20T05:00:00Z',
+  report:JSON.stringify(limited),reportSources:[]}});
+for(const html of [render(IntegratedReport,{text:JSON.stringify({...limited,originalProductInventory})}),limitedShare]) {
+  const intro=html.slice(html.indexOf('class="report-summary"'),html.indexOf('class="report-reading-nav"'));
+  assert(intro.includes('<strong>M3（未確認）</strong>とＭ５（不採用）を確認する。'));
+  assert(intro.includes(`M2（${breadCourse}）とM4（${pairingCourse}）は掲載済み。`));
+  assert(!intro.includes('未確認コース')&&!intro.includes('棄却コース'));
+  assert(intro.includes('<h3>補足出典の確認範囲</h3>')&&intro.includes('補足ページ1件は照合できませんでした。'));
+  assert(!intro.includes('日別の予約数は未提供。'));
+  assert(html.slice(html.indexOf('判断前に押さえる制約')).includes(sourceNotice),'keep the full limitations list');
+  assert(html.includes('M3 · 未確認コース')&&html.includes('M5 · 棄却コース'),'retain product names in the separate inventory');
+}
+const legacyProducts=render(IntegratedReport,{text:JSON.stringify({keyFindings:[],keyMessage:'M3を確認。',
+  productInventory:[{...modern.productInventory[0],id:'M3'}],limitations:['予約実績は未提供。']})});
+assert(legacyProducts.includes('M3（表示検証用コース）を確認。'));
+assert(!legacyProducts.slice(0,legacyProducts.indexOf('class="report-reading-nav"')).includes('report-limitations'));
 assert(render(SharedReportPage,{baseUrl:'https://example.com',token:null}).includes('この共有リンクではレポートを閲覧できません。'));
 const lockedShare=render(SharedReportPage,{baseUrl:'https://example.com',token:shareToken});
 assert(lockedShare.includes('type="password"') && lockedShare.includes('レポートを開く'));
