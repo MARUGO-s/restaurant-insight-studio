@@ -9,7 +9,8 @@ type SourceCheck = (sources: unknown) => boolean;
 const nonempty = (value: unknown): value is string => typeof value === "string" && !!value.trim();
 const object = (value: unknown): value is Record<string, any> => !!value && typeof value === "object" && !Array.isArray(value);
 
-export function validateReportIntegrity(report: Record<string, any>, agents: ReviewAgent[], validSources: SourceCheck) {
+export function validateReportIntegrity(report: Record<string, any>, agents: ReviewAgent[], validSources: SourceCheck,
+  maskedOriginals: ReadonlyMap<number, string> = new Map()) {
   const reviews = report.claimReviews;
   const seen = new Set<string>();
   if (!Array.isArray(reviews)) throw new Error("claimReviews: 専門調査の主張審査が必要です");
@@ -20,13 +21,15 @@ export function validateReportIntegrity(report: Record<string, any>, agents: Rev
     const matchingAgents = agents.filter(a => a.id === review.agentId);
     const agent = matchingAgents.length === 1 ? matchingAgents[0] : undefined;
     if (!agent) issues.push(`${path}.agentId: 一意に存在する専門担当idが必要です`);
+    // Only the server can supply this witness, never the generated document.
+    const original = maskedOriginals.get(index) ?? review.claim;
     if (!nonempty(review.claim)) issues.push(`${path}.claim: 空でない逐語引用が必要です`);
-    else if (agent && !agent.text.includes(review.claim)) issues.push(`${path}.claim: 指定担当の原文に連続する逐語引用がありません（安全な太字復元も不成立）`);
+    else if (agent && !agent.text.includes(original)) issues.push(`${path}.claim: 指定担当の原文に連続する逐語引用がありません（安全な太字復元も不成立）`);
     if (!["supported", "conditional", "unverified", "rejected"].includes(review.decision)) issues.push(`${path}.decision: supported/conditional/unverified/rejectedを指定してください`);
     if (!nonempty(review.reason)) issues.push(`${path}.reason: 支持・反証と採否の理由が必要です`);
     if (!validSources(review.sources)) issues.push(`${path}.sources: 取得済みの追跡可能なURL配列が必要です`);
     else if (["supported", "conditional"].includes(review.decision) && !review.sources.length) issues.push(`${path}.sources: supported/conditionalには根拠URLが必要です`);
-    const key = JSON.stringify([review.agentId, review.claim]);
+    const key = JSON.stringify([review.agentId, original]);
     if (seen.has(key)) issues.push(`${path}.claim: 同じ担当・逐語引用の審査が重複しています`);
     seen.add(key);
   }
@@ -45,7 +48,8 @@ export function validateReportIntegrity(report: Record<string, any>, agents: Rev
   // Literal recurrence only: paraphrases and factual entailment still require human review.
   for (const [index, review] of reviews.entries()) {
     if (review.decision === "supported") continue;
-    const claims = [review.claim, visibleClaimText(review.claim)].flatMap(text => text.split(/[。！？\n]+/))
+    const original = maskedOriginals.get(index);
+    const claims = [review.claim, visibleClaimText(review.claim), ...(original ? [original, visibleClaimText(original)] : [])].flatMap(text => text.split(/[。！？\n]+/))
       .map((s: string) => s.trim()).filter((s: string) => s.length >= 8);
     if (findings.some((f: any) => f.confidence === "confirmed"
       && claims.some((claim: string) => [f.title, f.issue, f.evidence].some(value => typeof value === "string"

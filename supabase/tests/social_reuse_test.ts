@@ -260,3 +260,66 @@ Deno.test("Grok shares only an owner-specific prompt prefix, never periods, sear
     }
   });
 });
+
+Deno.test("Grok full and fallback research both require actual X search; tool turns have no minimum", async () => {
+  const prompt = buildResearchPrompts(input).social;
+  assert.doesNotMatch(prompt, /2〜4ツールターン/);
+  for (const attempts of [1, 2]) {
+    const failed = { text: baseText, searched: false };
+    await withProvider(attempts === 1 ? [failed, failed] : [failed], async requests => {
+      const d = database();
+      const result = await socialResearch(d.db, run(), { attempts, job_key: "social_recent" }, prompt,
+        { costDb: d.db, userId: "owner", operation: "social_recent" });
+      assert.equal(result.status, "error");
+      assert.match(result.error ?? "", /X検索/);
+      assert.equal(requests.length, attempts === 1 ? 2 : 1);
+    });
+  }
+});
+
+Deno.test("Grok retry pins a delta to its original live baseline and defers a late fallback to a fresh lease", async t => {
+  for (const scenario of ["valid delta", "replaced baseline", "late fallback"]) await t.step(scenario, async () => {
+    const b = base(), d = database(b), current = run();
+    const job = { id: "job", job_key: "social_recent", attempts: 1, lease_until: new Date(Date.now() + 30_000).toISOString() };
+    const meter = { costDb: d.db, userId: "owner", runId: current.id, jobId: job.id, operation: job.job_key };
+    const late = scenario === "late fallback", text = late ? "監査なし" : audited();
+    await withProvider([{ text }, ...(late ? [{ text: baseText }] : [])], async requests => {
+      const first = await socialResearch(d.db, current, job, "調査", meter);
+      assert.equal(first.status, late ? "partial" : "done");
+      assert.equal(requests.length, 1);
+      const row = { ...d.costs[0], ...d.costs.at(-1), attempt_number: 1 };
+      const db = { from(table: string) {
+        const query = d.db.from(table);
+        if (table === "restaurant_insight_cost_events") query.limit = () => ({ data: [row], error: null });
+        return query;
+      } };
+      if (scenario === "replaced baseline") b.reportId = "another-report";
+      const post = globalThis.fetch, lookups: string[] = [];
+      globalThis.fetch = async (url, init) => {
+        if (init?.method === "POST") return post(url, init);
+        lookups.push(String(url));
+        return Response.json({ id: row.request_metadata.provider_response_id, model: row.model, status: "completed",
+          output_text: text, usage: { server_side_tool_usage_details: { x_search_calls: 1 } } });
+      };
+      const retry = () => socialResearch(db, current, { ...job, attempts: 2, lease_until: new Date(Date.now() + 360_000).toISOString() },
+        "調査", { ...meter, costDb: db, attempt: 2 });
+      if (scenario === "replaced baseline") {
+        await assert.rejects(retry, /料金記録/);
+        assert.deepEqual(lookups, []);
+        assert.equal(requests.length, 1);
+        return;
+      }
+      const result = await retry();
+      assert.deepEqual(lookups, ["https://api.x.ai/v1/responses/" + row.request_metadata.provider_response_id]);
+      assert.equal(requests.length, late ? 2 : 1);
+      assert.equal(result.status, "done");
+      if (late) {
+        assert.equal(result.reuse?.mode, "full");
+        assert.equal(result.reuse?.fallbackReason, "delta_quality_gate_failed");
+      } else {
+        assert.equal(result.text, first.text);
+        assert.deepEqual(result.reuse, first.reuse);
+      }
+    });
+  });
+});

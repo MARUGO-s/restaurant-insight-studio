@@ -1,5 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2.116.0";
-import { type Baseline, type ResearchPlan, type ReuseInfo, type SocialScope, researchKey, planSocialResearch, deltaInstructions, parseDelta, mergeDelta, reuseInfo, updateSummary } from "./social-reuse.ts";
+import { type Baseline, type ResearchPlan, type ReuseInfo, type SocialScope, researchKey, socialMatch, planSocialResearch, deltaInstructions, parseDelta, mergeDelta, reuseInfo, updateSummary } from "./social-reuse.ts";
 import { recoverUnreadCoverageLinks } from "./source-recovery.ts";
 import { validateReportIntegrity } from "./report-integrity.ts";
 import { expandReviews, reviewIndex, reviewIndexHash } from "./review-codec.ts";
@@ -105,9 +105,75 @@ function sourceUrls(text: string, extra: string[] = []): string[] {
   }))];
 }
 // Only a prompt/display projection: never rewrite stored provider notes or quotations.
+const EVIDENCE_URL = /https?:\/\/[^\s<>"`\\\[\]（）)。、。「」『』【】〈〉《》［］｛｝／]+/gi;
+const HIDDEN_URL = "〔出典未確認〕";
 function evidenceText(text: string, known: Set<string> | Map<string, string>) {
-  return text.replace(/https?:\/\/[^\s<>"`\\\[\]（）)。、。「」『』【】〈〉《》［］｛｝／]+/gi,
-    url => (known instanceof Map ? known.get(url) : known.has(url) ? url : undefined) ?? "〔出典未確認〕");
+  return text.replace(EVIDENCE_URL, url => (known instanceof Map ? known.get(url) : known.has(url) ? url : undefined) ?? HIDDEN_URL);
+}
+
+// Label otherwise unnumbered link lines by agent and original line number.
+// This is independent of the existing Q numbering and its saved hashes.
+function linkLineIndex(agents: Agent[], notes: string[], known: Map<string, string>) {
+  const lines = new Map<string, [string, string]>();
+  const reserved = new Set(agents.flatMap(a => a.text.match(/L\d+_\d+/g) ?? []));
+  const marked = notes.map((note, n) => {
+    let fenced = false;
+    const original = agents[n].text.split("\n");
+    return note.split("\n").map((line, i) => {
+      if (/^\s*(?:\x60{3,}|~{3,})/.test(line)) fenced = !fenced;
+      if (fenced || line !== original[i] || /^\s*#|[|｜]|[QL]\d+[:_]/.test(line)) return line;
+      const claim = line.replace(/^\s*(?:[-+*]|\d+[.)])\s+/, "").trim();
+      const id = `L${n + 1}_${i + 1}`;
+      if (reserved.has(id) || claim.length > 500 || !/https?:\/\//i.test(claim)) return line;
+      const tokens = claim.match(EVIDENCE_URL);
+      if (tokens?.length !== 1 || claim.replace(tokens[0], "").trim().length < 16) return line;
+      const masked = !known.has(tokens[0]);
+      const shown = masked ? evidenceText(claim, known) : claim;
+      if (masked && (claim.includes(HIDDEN_URL) || /SRC\d+/.test(claim))) return line;
+      lines.set(id, [agents[n].id, shown]);
+      return line.replace(claim, () => id + ":" + claim);
+    }).join("\n");
+  });
+  return { marked, lines };
+}
+
+// Reconstruct a *private*, byte-exact witness for a quotation of the prompt.
+// Hidden URLs never become sources, hyperlinks or fields in the saved report.
+async function maskedClaimOriginals(report: Record<string, any>, agents: Agent[], index: string[], saved: any) {
+  const originals = new Map<number, string>();
+  if (!Array.isArray(report.claimReviews) || !report.claimReviews.some((r: any) => typeof r?.claim === "string" && r.claim.includes(HIDDEN_URL))) return originals;
+  const pin = saved.reviewIndexHash;
+  if (!Array.isArray(saved.sourceIndex) || saved.sourceIndex.length !== index.length || !index.every((url, i) => url === saved.sourceIndex[i])
+    || typeof pin !== "string") return originals;
+  const extended = pin === await reviewIndexHash(agents, true);
+  if (!extended && pin !== await reviewIndexHash(agents)) return originals;
+  const { notes } = reviewIndex(agents, extended);
+  const known = new Map(index.map((url, i) => [url, "SRC" + (i + 1)]));
+  const unique = (text: string, claim: string) => text.indexOf(claim) >= 0 && text.indexOf(claim) === text.lastIndexOf(claim);
+  for (const [i, review] of report.claimReviews.entries()) {
+    const claim = review?.claim;
+    if (typeof claim !== "string" || !claim.includes(HIDDEN_URL) || review.decision === "supported"
+      || claim.replaceAll(HIDDEN_URL, "").trim().length < 16 || /SRC[0-9]+/.test(claim)) continue;
+    const n = agents.findIndex(a => a.id === review.agentId);
+    if (n < 0) continue;
+    const raw = agents[n].text;
+    if (raw.includes(claim) || raw.includes(HIDDEN_URL)) continue;
+    const projected = evidenceText(raw, known);
+    if (!unique(projected, claim) || !unique(evidenceText(notes[n], known), claim)) continue;
+    const start = projected.indexOf(claim), end = start + claim.length;
+    let shift = 0;
+    const hidden = new Map<number, string>();
+    for (const token of raw.matchAll(EVIDENCE_URL)) {
+      const offset = token.index + shift;
+      if (offset >= end) break;
+      const replacement = known.get(token[0]) ?? HIDDEN_URL;
+      if (offset >= start && replacement === HIDDEN_URL) hidden.set(offset - start, token[0]);
+      shift += replacement.length - token[0].length;
+    }
+    const original = claim.replaceAll(HIDDEN_URL, (_: string, offset: number) => hidden.get(offset) ?? HIDDEN_URL);
+    if (!original.includes(HIDDEN_URL) && unique(raw, original) && evidenceText(original, known) === claim) originals.set(i, original);
+  }
+  return originals;
 }
 function agentSourceUrls(agent: Agent): string[] {
   // `sources` in older jobs includes generated prose; even two models copying
@@ -214,7 +280,7 @@ function quotaDiagnostics(diagnostics: ProviderDiagnostics): string {
 class ProviderRequestError extends Error {
   constructor(message: string, public diagnostics: ProviderDiagnostics, public costId: string) { super(message); this.name = "ProviderRequestError"; }
 }
-type MeterContext = { costDb: any; userId: string; runId?: string; reportId?: string; jobId?: string; attempt?: number; operation: string; researchMetadata?: Record<string, unknown>; checkpoint?: (data: any) => Promise<void> };
+type MeterContext = { costDb: any; userId: string; runId?: string; reportId?: string; jobId?: string; attempt?: number; operation: string; researchMetadata?: Record<string, unknown>; checkpoint?: (data: any) => Promise<void>; xaiLookupUsed?: boolean };
 const pricingAsOf = () => new Date().toISOString().slice(0, 10);
 const asCount = (value: unknown): number | null => typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : null;
 
@@ -460,7 +526,7 @@ async function requestJson(url: string, key: string, payload: any, keyInQuery: b
     if (error instanceof StreamFailure) streamFailure = error.diagnostics;
     requestPhase = "interrupted";
     transportError = safeProviderMessage(error instanceof Error ? error.message : error, key, 300);
-    const stored = provider === "xAI" ? await retrieveXaiResponse(key, latest.id) : null;
+    const stored = provider === "xAI" && !meter.xaiLookupUsed ? await retrieveXaiResponse(key, latest.id) : null;
     if (stored?.data) {
       latest = data = stored.data; recovered = true;
       response = new Response(null, { status: 200 });
@@ -488,10 +554,7 @@ async function requestJson(url: string, key: string, payload: any, keyInQuery: b
   if (truncated && !allowEmpty && (!allowPartial || !text)) throw new Error(`${provider}の回答が途中終了しました。途中結果を保存して、この工程だけ再試行します。`);
   if (["failed", "cancelled"].includes(data?.status)) throw new Error(`${provider}の処理が完了しませんでした。利用量はAPI料金に記録しました。`);
   if (!text && !allowEmpty) throw new Error("AIから調査結果が返りませんでした");
-  const xDetails = data?.usage?.server_side_tool_usage_details ?? {};
-  const xSearchPerformed = (xDetails.x_search_calls ?? 0) > 0 || (xDetails.x_posts_fetched ?? 0) > 0
-    || (data?.usage?.server_side_tool_usage?.SERVER_SIDE_TOOL_X_SEARCH ?? 0) > 0
-    || (data?.output ?? []).some((item: any) => ["x_keyword_search", "x_semantic_search"].includes(item.name ?? item.function?.name));
+  const xSearchPerformed = provider === "xAI" && verifiedXSearch(data);
   const toolSources = collectUrls(data, provider);
   return { text, sources: toolSources, toolSources, partial: truncated, costId, xSearchPerformed,
     responseId: typeof data?.id === "string" ? data.id : null, responseStatus: typeof data?.status === "string" ? data.status : null };
@@ -579,7 +642,16 @@ function requireResearchProviders(agents: Agent[]) {
     throw new Error("OpenAI・Gemini・Grokの3社すべての専門調査が完了していないため統合できません。未完了の調査を再開してください。");
   }
 }
-async function xaiResearch(task: string, meter: MeterContext, options: { plan: ResearchPlan; cacheKey: string; common: string }): Promise<Agent & { xSearchPerformed?: boolean }> {
+function verifiedXSearch(data: any) {
+  const details = data?.usage?.server_side_tool_usage_details;
+  return [details?.x_search_calls, details?.x_posts_fetched, data?.usage?.server_side_tool_usage?.SERVER_SIDE_TOOL_X_SEARCH]
+    .some(count => (asCount(count) ?? 0) > 0)
+    || (Array.isArray(data?.output) && data.output.some((item: any) => item?.status === "completed"
+      && ["x_keyword_search", "x_semantic_search"].includes(item.name ?? item.function?.name)));
+}
+type SocialResult = Agent & { xSearchPerformed?: boolean; responseId?: string | null; responseStatus?: string | null; costId?: string; partial?: boolean };
+const SOCIAL_TIMEOUT = 300_000;
+async function xaiResearch(task: string, meter: MeterContext, options: { plan: ResearchPlan; cacheKey: string; common: string }): Promise<SocialResult> {
   try {
     const key = env("XAI_API_KEY"); if (!key) throw new Error("xAI APIキーが未設定です");
     const model = env("XAI_RESEARCH_MODEL") || "grok-4.7";
@@ -588,22 +660,28 @@ async function xaiResearch(task: string, meter: MeterContext, options: { plan: R
     const input = [{ role: "user", content: options.common }, { role: "user", content: task }];
     const result = await requestJson("https://api.x.ai/v1/responses", key, { model, input, reasoning: { effort: "low" },
       tools: [{ type: "x_search", from_date: options.plan.fromDate, to_date: options.plan.toDate }, { type: "web_search" }],
-      prompt_cache_key: options.cacheKey, max_turns: 4, max_output_tokens: 7000, stream: true }, false, meter, 300_000, true);
+      prompt_cache_key: options.cacheKey, max_turns: 4, max_output_tokens: 7000, stream: true }, false, meter, SOCIAL_TIMEOUT, true);
+    if (!result.partial && result.responseStatus !== "completed") throw new Error("X調査の完了通知を確認できませんでした。");
     return { id: "social", provider: "xAI Grok", status: result.partial ? "partial" : "done", ...result, sources: result.toolSources };
   } catch (error) { return { id: "social", provider: "xAI Grok", status: "error", text: "", sources: [], error: clean(error instanceof Error ? error.message : error, 300) }; }
 }
 // The service-role client must always scope both reports and runs to this owner.
-async function loadSocialBaseline(db: any, run: any, scope: SocialScope): Promise<Baseline | undefined> {
-  const { data: reports, error } = await db.from("restaurant_insight_reports")
-    .select("id,run_id,user_id,created_at,deleted_at").eq("user_id", run.user_id).eq("store_url", run.input.storeUrl)
-    .is("deleted_at", null).lt("created_at", run.started_at).order("created_at", { ascending: false }).limit(20);
+async function loadSocialBaseline(db: any, run: any, scope: SocialScope, pin?: { reportId: string; runId: string }): Promise<Baseline | undefined> {
+  const url = run.input.storeUrl;
+  let query = db.from("restaurant_insight_reports").select("id,run_id,user_id,created_at,deleted_at")
+    .eq("user_id", run.user_id).is("deleted_at", null).lt("created_at", run.started_at);
+  query = /[?#]/.test(url) ? query.eq("store_url", url) : query.in("store_url", [url, url.endsWith("/") ? url.slice(0, -1) : url + "/"]);
+  if (pin) query = query.eq("id", pin.reportId).eq("run_id", pin.runId);
+  const { data: reports, error } = await query.order("created_at", { ascending: false }).limit(20);
   if (error) throw error;
   for (const report of reports ?? []) {
-    if (!report.run_id || report.run_id === run.id) continue;
+    if (!report.run_id || report.run_id === run.id || report.user_id !== run.user_id || report.deleted_at
+      || (pin && (report.id !== pin.reportId || report.run_id !== pin.runId))) continue;
     const { data: prior, error: runError } = await db.from("restaurant_insight_runs")
       .select("id,user_id,status,input,started_at,report_deleted_at").eq("id", report.run_id).eq("user_id", run.user_id).maybeSingle();
     if (runError) throw runError;
-    if (!prior || prior.status !== "done" || prior.report_deleted_at || researchKey(prior.input) !== researchKey(run.input)) continue;
+    if (!prior || prior.id !== report.run_id || prior.user_id !== run.user_id || prior.status !== "done"
+      || prior.report_deleted_at || !socialMatch(run.input, prior.input)) continue;
     const { data: jobs, error: jobError } = await db.from("restaurant_insight_jobs").select("job_key,status,output").eq("run_id", prior.id).in("job_key", [scope, "market"]);
     if (jobError) throw jobError;
     const saved = jobs?.find((j: any) => j.job_key === scope && j.status === "done" && j.output?.status === "done");
@@ -615,17 +693,91 @@ async function loadSocialBaseline(db: any, run: any, scope: SocialScope): Promis
       identityNotes: market?.output?.text ? clean(market.output.text, 2200) : "" };
   }
 }
+// A retry may read the original response, but must never buy a replacement
+// while acceptance/completion is uncertain. The latest charge may be a fallback.
+async function recoverSocial(db: any, run: any, job: any, scope: SocialScope) {
+  const unavailable = () => new Error("前回のX調査と料金記録を確認できません。重複課金を防ぐため再送を保留しています。");
+  const scoped = (query: any) => query.eq("user_id", run.user_id).eq("run_id", run.id).eq("job_id", job.id)
+    .eq("provider", "xAI").eq("operation", scope);
+  const { data: rows, error } = await scoped(db.from("restaurant_insight_cost_events")
+    .select("id,user_id,run_id,job_id,provider,operation,attempt_number,model,request_status,request_metadata,pricing_as_of,created_at"))
+    .order("created_at", { ascending: false }).limit(1);
+  if (error || !Array.isArray(rows)) throw unavailable();
+  const prior = rows[0];
+  if (!prior) {
+    if (job.output?.costId || job.output?.responseId) throw unavailable();
+    return;
+  }
+  const meta = prior.request_metadata;
+  if (!prior.id || prior.user_id !== run.user_id || prior.run_id !== run.id || prior.job_id !== job.id
+    || prior.provider !== "xAI" || prior.operation !== scope || !Number.isSafeInteger(prior.attempt_number)
+    || prior.attempt_number < 1 || prior.attempt_number >= job.attempts) throw unavailable();
+  if (prior.request_status === "failed" || (prior.request_status === "succeeded" && meta?.response_status === "incomplete")) return;
+  if (!["unknown", "succeeded"].includes(prior.request_status) || meta?.research_version !== 1
+    || !["incremental", "full"].includes(meta.research_mode) || !meta.provider_response_id
+    || (job.output?.costId === prior.id && job.output.responseId && job.output.responseId !== meta.provider_response_id)) throw unavailable();
+
+  // Reconstruct the original window. Never attach the response to a newer
+  // report, or carry forward a deleted baseline or a different set of sources.
+  const incremental = meta.research_mode === "incremental";
+  const at = new Date(incremental ? meta.research_updated_at ?? prior.created_at : meta.full_research_at);
+  if (!Number.isFinite(at.getTime())) throw unavailable();
+  let baseline: Baseline | undefined;
+  if (incremental) {
+    if (!meta.baseline_report_id || !meta.baseline_run_id) throw unavailable();
+    baseline = await loadSocialBaseline(db, run, scope, { reportId: meta.baseline_report_id, runId: meta.baseline_run_id });
+  } else if (meta.baseline_report_id || meta.baseline_run_id) throw unavailable();
+  const plan = planSocialResearch(run.input, run.user_id, scope, at, baseline);
+  if (plan.mode !== meta.research_mode || plan.fullResearchAt !== meta.full_research_at
+    || (plan.fromDate ?? null) !== meta.search_from_date || plan.toDate !== meta.search_to_date
+    || (incremental && plan.reason !== meta.research_reason)) throw unavailable();
+  plan.reason = meta.research_reason;
+
+  const { data, status } = await retrieveXaiResponse(env("XAI_API_KEY"), meta.provider_response_id);
+  if (status === "pending") throw new Error("前回のX調査を実行中です。再送せず同じ応答の完了を確認します。");
+  if (!data || (data.model && data.model !== prior.model && !data.model.startsWith(prior.model + "-"))
+    || (prior.request_status === "succeeded" && data.status !== "completed")) throw unavailable();
+  if (prior.request_status === "unknown") {
+    const model = data.model ?? prior.model;
+    const measurement = readUsage("xAI", model, data, prior.pricing_as_of);
+    const patch = { model, request_status: ["failed", "cancelled"].includes(data.status) ? "failed" : "succeeded",
+      measurement_status: measurement.measurementStatus, usage: measurement.usage, rates: measurement.rates, list_price_usd: measurement.cost,
+      request_metadata: { ...meta, request_phase: "finished", response_status: data.status,
+        reconciliation_status: measurement.cost === null ? "usage_missing" : "recovered", reconciliation_checked_at: new Date().toISOString() } };
+    const updated = await scoped(db.from("restaurant_insight_cost_events").update(patch)).eq("id", prior.id)
+      .eq("attempt_number", prior.attempt_number).eq("request_status", "unknown")
+      .eq("request_metadata->>provider_response_id", data.id).select("id").maybeSingle();
+    if (updated.error || updated.data?.id !== prior.id) throw unavailable();
+  }
+  if (data.status !== "completed") return { lookupUsed: true };
+  const text = responseText(data);
+  if (!text) throw unavailable();
+  const sources = collectUrls(data, "xAI");
+  const result: SocialResult = { id: "social", provider: "xAI Grok", status: "done", partial: false, text, sources, toolSources: sources,
+    costId: prior.id, responseId: data.id, responseStatus: data.status, xSearchPerformed: verifiedXSearch(data) };
+  return { lookupUsed: true, result, plan, fallbackReason: meta.full_fallback_reason };
+}
+
 async function socialResearch(db: any, run: any, job: any, prompt: string, meter: MeterContext): Promise<Agent> {
   // A completed answer checkpoint survives a later finish-RPC interruption.
   // It belongs to this durable job, so recovering it starts no new generation.
+  const scope = job.job_key as SocialScope, now = new Date();
   if (job.output?.researchComplete === true && job.output?.status === "done" && job.output?.reuse?.version === 1
-    && typeof job.output.text === "string" && Array.isArray(job.output.sources)) return job.output;
-  const scope = job.job_key as SocialScope, now = new Date(), started = Date.now();
+    && job.output.xSearchPerformed !== false && job.output.text?.trim() && Array.isArray(job.output.sources)) {
+    const saved = job.output.reuse;
+    if (saved.mode === "incremental" && (!saved.baseReportId || !saved.baseRunId ||
+      !await loadSocialBaseline(db, run, scope, { reportId: saved.baseReportId, runId: saved.baseRunId }))) {
+      throw new Error("前回のX調査の基準レポートを確認できないため、保存結果の再利用を停止しました。");
+    }
+    return job.output;
+  }
+  const recovered = job.attempts > 1 && job.id ? await recoverSocial(db, run, job, scope) : undefined;
+  if (recovered?.lookupUsed) meter = { ...meter, xaiLookupUsed: true };
   let baseline: Baseline | undefined, lookupFailed = false;
   if (job.attempts === 1) {
     try { baseline = await loadSocialBaseline(db, run, scope); } catch { lookupFailed = true; }
   }
-  let plan = planSocialResearch(run.input, run.user_id, scope, now, baseline, job.attempts);
+  let plan = recovered?.plan ?? planSocialResearch(run.input, run.user_id, scope, now, baseline, job.attempts);
   if (lookupFailed) plan.reason = "baseline_lookup_failed";
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([run.user_id, researchKey(run.input), prompt])));
   // Only common instructions and identical store/reference data share a routing
@@ -634,32 +786,38 @@ async function socialResearch(db: any, run: any, job: any, prompt: string, meter
   const metadataFor = (p: ResearchPlan, fallbackReason?: string) => ({ research_version: 1, research_mode: p.mode, research_reason: p.reason,
     baseline_report_id: p.baseline?.reportId ?? null, baseline_run_id: p.baseline?.runId ?? null,
     full_research_at: p.fullResearchAt, search_from_date: p.fromDate ?? null, search_to_date: p.toDate,
+    ...(p.mode === "incremental" ? { research_updated_at: p.updatedAt } : {}),
     ...(fallbackReason ? { full_fallback_reason: fallbackReason } : {}) });
   const role = scope === "social_recent" ? "直近12か月の一般利用者の体験を担当。過去・系列比較は別担当。"
     : "12か月より前の体験と店舗公式発信との差を担当。最近の体験は再収集せず、古い情報を現在の運用と断定しない。";
   const requestOptions = (plan: ResearchPlan) => ({ plan, cacheKey, common: prompt });
   const fullPrompt = (p: ResearchPlan) => `${role}\nX検索の担当期間（UTC）: ${p.fromDate ? `${p.fromDate} 00:00以上〜` : ""}${p.toDate} 00:00未満。期間外の投稿は混ぜない。根拠を優先し本文2,000〜4,000字程度。少ない場合は水増ししない。`;
-  const m = { ...meter, researchMetadata: metadataFor(plan) };
-  if (plan.mode === "full") {
-    const result = await xaiResearch(fullPrompt(plan), m, requestOptions(plan));
-    return { ...result, reuse: reuseInfo(plan, result.sources) };
-  }
+  const fullResearch = async (p: ResearchPlan, fallbackReason?: string, saved?: SocialResult): Promise<Agent> => {
+    const result = saved ?? await xaiResearch(fullPrompt(p), { ...meter, researchMetadata: metadataFor(p, fallbackReason) }, requestOptions(p));
+    if (result.status === "done" && !result.xSearchPerformed) {
+      return { ...result, status: "error", error: "専用X検索の実行を確認できませんでした。" };
+    }
+    return { ...result, reuse: reuseInfo(p, result.sources, undefined, fallbackReason) };
+  };
+  if (plan.mode === "full") return await fullResearch(plan, recovered?.fallbackReason, recovered?.result);
   const baselineSources = plan.baseline?.output.toolSources ?? [];
   const context = deltaInstructions(plan, scope);
-  const delta = await xaiResearch(`${role}\n${evidenceText(context, new Set(baselineSources))}`, m, requestOptions(plan));
+  const delta = recovered?.result ?? await xaiResearch(`${role}\n${evidenceText(context, new Set(baselineSources))}`,
+    { ...meter, researchMetadata: metadataFor(plan) }, requestOptions(plan));
   if (delta.status !== "done") return delta; // Normal durable retry uses full research, never repeats this paid delta attempt.
-  const parsed = parseDelta(delta.text);
+  const parsed = parseDelta(delta.text, plan);
   if (parsed && delta.xSearchPerformed) {
     const merged = mergeDelta(plan, { text: parsed.text, sources: delta.sources }, parsed.audit);
     const toolSources = sourceUrls("", [...(plan.baseline?.output.toolSources ?? []), ...(delta.toolSources ?? [])]);
     return { ...delta, ...merged, sources: toolSources, toolSources };
   }
   const fallbackReason = !parsed ? "delta_quality_gate_failed" : "delta_search_not_verified";
-  if (Date.now() - started > 90_000) return { ...delta, status: "partial", error: "差分調査の品質確認が不十分なため、全範囲の調査を再開します" };
+  // Leave a margin for metering and checkpoint I/O inside the 360-second job lease.
+  const deadline = Math.min(now.getTime() + 360_000, job.lease_until ? Date.parse(job.lease_until) : Infinity);
+  if (!(deadline - Date.now() >= SOCIAL_TIMEOUT + 15_000)) return { ...delta, status: "partial", error: "差分調査の品質確認が不十分なため、全範囲の調査を再開します" };
   plan = planSocialResearch(run.input, run.user_id, scope, now, undefined, 2);
   plan.reason = "quality_full_fallback";
-  const result = await xaiResearch(fullPrompt(plan), { ...meter, researchMetadata: metadataFor(plan, fallbackReason) }, requestOptions(plan));
-  return { ...result, reuse: reuseInfo(plan, result.sources, undefined, fallbackReason) };
+  return await fullResearch(plan, fallbackReason);
 }
 function normalizeSites(value: unknown): SiteTarget[] {
   if (!Array.isArray(value) || !value.length || value.length > 12) throw new Error("分析するグルメサイトを1〜12件選んでください");
@@ -806,7 +964,8 @@ ${ctx}`, gourmet: `指定媒体だけをGoogle Searchで各々個別検索し、
 末尾に取得済み全商品を掲載順に、空白整形なしの1行で出力。<MENU_INVENTORY>[["正式名","掲載価格（税区分・単位・条件込み）","人数・時間・飲料有無・品数・曜日・予約締切・人数変更・キャンセル等の条件","媒体名","出典"]]</MENU_INVENTORY>
 各行は5文字列固定。価格・条件の不明箇所は未確認。出典は今回の該当する取得本文のpageId（P番号）があればその値、なければ実際の取得URL。P番号は台帳内だけで使い、前回の番号は流用せず、一覧だけを読んだときは一覧を指定。商品なしは空配列とし本文に理由を書く。
 ${researchRules}
-${ctx}`, social: `X検索を必ず実行（2〜4ツールターン）。店名・表記ゆれ・地域・グループ名で当該店を絞り、反例も探す。同じ条件の再検索・同じ投稿の再取得は確認が必要なときに限り、未調査の語や期間を優先。プロフィール・親投稿・スレッド・Webの追加取得は、店舗や投稿主体の同定、文脈・矛盾・反証、公式や指定媒体との照合などに必要な場合に限る。
+${ctx}`, social: `X検索を必ず実行。店名・表記ゆれ・地域・グループ名の検索語をまとめ、系列別店を除外し、反例も探す。未調査の語・期間・観点を優先し、不足時は別の語で補う。7観点・反例・出典の確認を終え、追加の検索で解消できる不足がなければ、その時点で検索を終える。同じ条件の再検索・同じ投稿の再取得、同一プロフィールの再取得や親投稿・スレッドの展開、Webの追加取得は、店舗や投稿主体の同定・文脈・矛盾・反証・公式や指定媒体との照合に必要な場合に限る。
+前回から12か月の境界を越えた投稿は過去側へ移し、直近件数に含めず、同じ投稿IDは全期間を通じ一度だけ数える。
 検索語・対象期間・実読期間と件数（判明時）・別店の除外基準を明記。各投稿の個別URL・投稿日・主体（一般/公式/広告PR/不明）・体験・留保は投稿ごとに一度記録。料理・飲料、接客、提供速度、席・テラス等の環境、価格、予約、利用場面を好意/批判/中立で整理し、テーマごとに具体例・反例・鮮度を示す。
 広告を一般客の支持とせず、食べログ口コミと混ぜない。公式・選択媒体の訴求とのズレ、活かせる魅力、現場確認が必要な改善仮説、返信・発信例を示す。少数・偏り・該当なしは制約と追加確認先を明記し、需要比率・満足度・改善効果を創作しない。
 ${researchRules}
@@ -895,12 +1054,13 @@ function buildSynthesisPrompt(input: any, agents: Agent[], repairFeedback = "", 
   const targets = selectedSites.map((site: SiteTarget) => ({ ...site, url: known.get(site.url) ?? site.url }));
   const ctx = contextFor(storeName, storeUrl, groupName, targets, input.researchFocus, input.referencePrompt);
   const { notes } = reviewIndex(agents, extendedQuotes);
+  const { marked, lines } = extendedQuotes ? linkLineIndex(agents, notes, known) : { marked: notes, lines: new Map() };
   const tableQuotes = extendedQuotes && notes.some(text => /[|｜][ \t]*Q[1-9]\d*:/.test(text));
   const courses = pages.map(({ url, retrievedAt, text }) => ({
     sourceId: known.get(url), retrievedAt, text: evidenceText(text.slice(0, 1200), known),
   }));
   const collected = agents.map((agent, i) => {
-    const note = `## ${agent.id} (${agent.provider})\n${evidenceText(notes[i], known)}`;
+    const note = `## ${agent.id} (${agent.provider})\n${evidenceText(marked[i], known)}`;
     if (!agent.menuInventory) return note;
     const rows = agent.menuInventory.map(p => [p.id, p.name, p.price, p.conditions, p.site, p.source]);
     return `${note}\n【取得済み商品台帳・各行は順にid,name,price,conditions,site,source。原本は全件保持】\n${evidenceText(JSON.stringify(rows), known)}`;
@@ -937,7 +1097,7 @@ researchCoverageは公式(official)、商圏・競合(market)、X(social)、指�
 keyFindingsにはF1等の一意id、confidence（confirmed=表示・事実を出典で確認 / inferred=根拠からの仮説 / unverified=未確認）、impact（誰のどんな判断に影響しうるか）、counterpoint（反例・別解釈）、verification（現場で確かめる内容・方法）を必須とする。confirmedでも事業効果の因果が証明された意味ではない。
 actionPlanはfindingIdsで課題と結び、owner（担当役割案）、steps（実行手順）、deliverable（作成・修正する具体物）、verification（完了と判断する確認方法）、metric（測定式・データ取得場所・期間）を必須とする。baselineは未提供なら「未取得。○○から取得」とし、targetは根拠のない改善率を避け「初週に基準値を取得後に設定」や検証可能な実施条件を書く。課題はすべて実行または確認施策に対応させる。情報が乏しければ確認事項1件と確認計画を記載し、空配列で完成させない。
 上記10章のidを必ず含める。情報がない章も欠落させず、調査範囲・未確認の理由・次に確認する方法を明記する。columns/rowsで掲載監査、取得済み全コース、競合比較、実施・測定計画を整理する。sourcesには下の出典URL台帳または今回のWeb検索で実際に取得した出典だけを使う。取得に失敗した個別口コミや再確認用URLはsourcesに入れず、失敗した経緯をlimitationへ書く。トップページの口コミ抜粋だけを読んだ場合、その取得済みトップページを出典とし、未読の個別口コミURLで置き換えない。未取得の媒体行はsources=[]でよく、scopeとlimitationに取得方法・制約を記す。URL・投稿日・確認日の推測や架空の例示URLは書かない。
-【必須の構造化審査】新規レポートは以下を省略できない。report.claimReviewsに全専門担当の主要な事実・因果・媒体同定・不利益の主張を1主張ずつ審査し、根拠不足の断定も漏らさず記録する。各行は[引用,"decision",理由,出典配列]。理由には個別に支持証拠・反証と採否の根拠を残す。引用は専門ノートの Q番号: 直後の一文全体（句点等または行末まで）${tableQuotes ? "または番号を振った表のセル全体（次の縦棒まで、前後の空白を除く）" : ""}が審査する一主張と一致するときだけ "Q番号" を指定。サーバーが担当と逐語原文を復元する。番号は出典ではない。複数の主張がある文は分け、文の一部・${tableQuotes ? "番号のない表や箇所" : "表・番号のない箇所"}も省略せず、引用を["agentId","claim"]（担当idとその担当のノートの連続した原文。Markdownの**等の記号・空白も保持。付加した番号や出典IDは含めない）にする。decisionはsupported/conditional/unverified/rejected。出典配列は実際に取得した個別出典を指定。supportedとconditionalには根拠URLが必要だが、URLの存在だけでは原資料との意味一致を保証しない。実際の原文が当該主張を支持するかを点検し、検索断片・母数不足・古い情報は留保する。conditionalは条件・追加確認を示し仮説としてのみ採用、unverifiedは未確認、rejectedは不採用。未確認・棄却した『注文が通りにくい』『予約で離脱しやすい』等を要点や本文で再び事実として断定しない。専門調査自体は原文保持するため、統合本文での注意だけで済ませずclaimReviewsにも記載する。
+【必須の構造化審査】新規レポートは以下を省略できない。report.claimReviewsに全専門担当の主要な事実・因果・媒体同定・不利益の主張を1主張ずつ審査し、根拠不足の断定も漏らさず記録する。各行は[引用,"decision",理由,出典配列]。理由には個別に支持証拠・反証と採否の根拠を残す。引用は専門ノートの Q番号: 直後の一文全体（句点等または行末まで）${tableQuotes ? "または番号を振った表のセル全体（次の縦棒まで、前後の空白を除く）" : ""}が審査する一主張と一致するときだけ "Q番号" を指定。サーバーが担当と逐語原文を復元する。${lines.size ? "URLを含む行にL番号（例 L2_7）があれば、その行全体が一主張のときは書き写さず引用欄にその番号を指定。〔出典未確認〕を含む行はsupportedにせず、留保を明記する。" : ""}番号は出典ではない。複数の主張がある文は分け、文の一部・${tableQuotes ? "番号のない表や箇所" : "表・番号のない箇所"}も省略せず、引用を["agentId","claim"]（担当idとその担当のノートの連続した原文。Markdownの**等の記号・空白も保持。付加した番号や出典IDは含めない）にする。URLを伏せた箇所やSRC番号をまたぐ場合は、意味を変えない連続した原文部分を引用し、伏せたURLは推測せず未確認とする。decisionはsupported/conditional/unverified/rejected。出典配列は実際に取得した個別出典を指定。supportedとconditionalには根拠URLが必要だが、URLの存在だけでは原資料との意味一致を保証しない。実際の原文が当該主張を支持するかを点検し、検索断片・母数不足・古い情報は留保する。conditionalは条件・追加確認を示し仮説としてのみ採用、unverifiedは未確認、rejectedは不採用。未確認・棄却した『注文が通りにくい』『予約で離脱しやすい』等を要点や本文で再び事実として断定しない。専門調査自体は原文保持するため、統合本文での注意だけで済ませずclaimReviewsにも記載する。
 keyFindingsとactionPlanのscopeは必須でstore/research/verificationのいずれか。調査URLの修正・媒体取り違え・旧調査データの差分整理はresearch、店舗側の運用・因果の未確認事項を確かめる仕事はverification、確認した根拠に基づく店舗改善はstore。researchを店舗の優先改善トップ3に混ぜない。findingIdsで参照する課題と施策のscopeは一致させ、分類が混ざる施策は分割する。
 report.productReviewsは取得済み商品台帳のid全件について1件ずつ、未知id・欠落・重複なしで記録する。各行は[id,status,個別の具体的審査理由,出典配列]。全項目を照合し、confirmedは原情報を採用、unverifiedは未確認、rejectedは不採用。statusが"corrected"のときだけ5番目に訂正した項目のオブジェクトを追加。name/price/conditions/site/sourceの変更分を完全な値で指定し、原本と同じ項目はサーバーが復元する。confirmed/correctedは採用するsourceを必ず出典配列に含める。gorp.jpのURLを『Google マップ（gorp.jp連携）』と扱わず、ページ実体に合う媒体名へ訂正する。未確認・棄却品は確定商品として本文に採用しない。productInventoryはサーバーが審査から作る表示用台帳、originalProductInventoryはサーバーがraw全件をそのまま保全する台帳であり、モデルは両者を出力しない。本文・表にも同じ訂正を反映し、元の誤媒体名を残さない。
 【KPIと検証手順の整合】同じ指標はactionPlan.metricと測定章で名称・式・分子/分母の単位・母集団・期間を一致させる。条件確認率を定義するなら『必須条件をすべて確認済みの商品数÷対象商品数』等と定義し、確認済み商品数を途中から条件欄確認数に置き換えない。欄数÷商品数は欄/商品という別の平均指標で、商品単位の達成率ではない。売上÷客数のような正当な異単位の指標は目的と単位を明示して使える。基準値は未提供なら未取得とする。成立前に中止する予約導線チェックでは完了メール・完了画面は検証できない。成立前までの無送信確認と成立後の確認は別施策へ分け、後者は店舗の事前許可・テスト枠・費用確認・取消/後片付け・担当を明示する。実予約や決済を無断で実行する指示は禁止。
@@ -1095,7 +1255,19 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   const prepared = preparedPages(savedOutput.hotpepperEvidence);
   const index = sourceIndex(agents, prepared);
   if (integrated.requiredReportVersion === 3) {
-    try { await expandReviews(report, agents, savedOutput.reviewIndexHash); }
+    try {
+      if (Array.isArray(report.claimReviews) && report.claimReviews.some((r: unknown) => Array.isArray(r) && typeof r[0] === "string" && /^L\d+_\d+$/.test(r[0]))) {
+        if (savedOutput.reviewIndexHash !== await reviewIndexHash(agents, true) || JSON.stringify(index) !== JSON.stringify(savedOutput.sourceIndex)) {
+          throw new Error("URLを含む引用行の元資料を照合できませんでした。");
+        }
+        const known = new Map(index.map((url, i) => [url, "SRC" + (i + 1)]));
+        const { lines } = linkLineIndex(agents, reviewIndex(agents, true).notes, known);
+        for (const row of report.claimReviews) {
+          if (Array.isArray(row) && lines.has(row[0])) row[0] = lines.get(row[0]);
+        }
+      }
+      await expandReviews(report, agents, savedOutput.reviewIndexHash);
+    }
     catch (error) { throw new ReportQualityError(error instanceof Error ? error.message : "審査原文を照合できません。", []); }
   }
   const used = resolveEvidenceFields(report, index, savedOutput.sourceIndex);
@@ -1131,12 +1303,13 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   let reviewedInventory: ReturnType<typeof validateReportIntegrity> | undefined;
   const quotationRecovery = integrated.requiredReportVersion === 3 ? recoverClaimQuotations(report, agents) : undefined;
   if (quotationRecovery) report = quotationRecovery.report;
+  const masked = integrated.requiredReportVersion === 3 ? await maskedClaimOriginals(report, agents, index, savedOutput) : new Map<number, string>();
   const checkIntegrity = () => {
     if (integrated.requiredReportVersion !== 3) return undefined;
     const known = new Set(observedSources.map(canonicalSource));
     try {
       return validateReportIntegrity(report, agents, sources => Array.isArray(sources) && sources.every(source =>
-        typeof source === "string" && sourceUrls("", [source]).length === 1 && known.has(canonicalSource(source))));
+        typeof source === "string" && sourceUrls("", [source]).length === 1 && known.has(canonicalSource(source))), masked);
     } catch (error) {
       const unresolved = cited.filter(url => !known.has(canonicalSource(url)));
       const hp = unresolved.filter(url => /^https:\/\/www\.hotpepper\.jp\/strJ\d{9}\/course_cno/.test(url));
@@ -1164,6 +1337,7 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   // Derive provenance from the metered response, never from generated report text.
   const model = integrated.model ?? input.synthesisModel;
   if (model) qualityGate.model = model;
+  if (masked.size) qualityGate.maskedClaimReviews = { version: 1, indices: [...masked.keys()], additionalGenerations: 0 };
   if (quotationRecovery) qualityGate.claimQuotationRecovery = { version: 1,
     status: quotationRecovery.corrections.length ? "recovered" : "unchanged", originalSha256: originalHash,
     corrections: quotationRecovery.corrections, additionalGenerations: 0 };
@@ -1894,7 +2068,7 @@ async function executeJob(db: any, job: any, run: any) {
         return;
       }
     } else if (job.job_key.startsWith("social_")) {
-      output = await socialResearch(db, run, job, prompts.social + previous, meter(job.job_key));
+      output = await socialResearch(db, run, job, prompts.social + (job.output?.responseStatus === "completed" ? "" : previous), meter(job.job_key));
     } else if (job.job_key === "synthesis") {
       const { data: rows, error } = await db.from("restaurant_insight_jobs").select("job_key,status,output").eq("run_id", run.id).neq("job_key", "synthesis");
       if (error) throw error;
@@ -1921,6 +2095,7 @@ async function executeJob(db: any, job: any, run: any) {
     } else throw new Error("不明な工程です");
     if (job.job_key.startsWith("social_") && output?.status === "done") {
       output.researchComplete = true;
+      completedSpecialist = output;
       await rpc(db, "restaurant_insight_checkpoint_job", { p_job_id: job.id, p_lease_token: job.lease_token, p_output: output });
     }
     const problem = output?.status === "error" ? output.error : output?.status === "partial" ? "調査結果が途中で終了したため、保存済みのノートから再試行します" : null;
