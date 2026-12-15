@@ -71,6 +71,45 @@ Deno.test("rendered menu requires exact final URL, canonical, store and visible 
   }
 });
 
+Deno.test("browser-only upgrade of a negative legacy check reads canonical attributes once and rejects ambiguous evidence", async () => {
+  const previous = { version: 1, ...origin, attempted: [lunch], pages: [] };
+  const renderer = { accountId: "a".repeat(32), token: "fixture", beforeDispatch: async () => {} };
+  const attributes = [{ name: "rel", value: "canonical" }, { name: "href", value: lunch }];
+  const valid = { attributes, html: "" };
+  for (const [mode, tags] of Object.entries({
+    normal: [{ ...valid, text: "" }], noText: [valid], duplicate: [valid, valid], missing: [],
+    ambiguous: [{ attributes: [...attributes, { name: "href", value: root }] }],
+    wrong: [{ attributes: [attributes[0], { name: "href", value: root }] }],
+    conflict: [{ attributes, html: '<link rel="canonical" href="' + root + '">' }],
+    missingHref: [{ attributes: [attributes[0]] }], missingRel: [{ attributes: [attributes[1]] }],
+  })) {
+    const state: any = { menuCheck: previous };
+    let calls = 0;
+    const success = mode === "normal" || mode === "noText";
+    for (let pass = 0; pass < 2; pass++) {
+      const result = await checkTabelogMenus(input, [lunch], [parent], origin, state.menuCheck,
+        async p => { Object.assign(state, structuredClone(p)); }, renderer, async (url, init) => {
+          calls++;
+          assert.equal(state.menuCheck.version, 2);
+          assert.deepEqual(state.menuCheck.priorCheck, previous);
+          assert.equal(init?.method, "POST");
+          assert.equal(new URL(String(url)).hostname, "api.cloudflare.com");
+          const req = JSON.parse(String(init?.body));
+          assert.equal(req.url, lunch);
+          assert.ok(req.elements.some((e: { selector: string }) => e.selector === 'link[rel="canonical"]'));
+          return Response.json({ success: true, meta: { finalUrl: lunch, status: 200, title }, result: [
+            { selector: "body", results: [{ text: item, width: 50, height: 50 }] },
+            { selector: ".rstdtl-menu-lst__info", results: [{ text: item, width: 20, height: 20 }] },
+            { selector: 'link[rel="canonical"]', results: tags },
+          ] });
+        });
+      assert.equal(result.length, success ? 1 : 0, mode);
+      if (!success) assert.match(state.menuCheck.failures[0].reason, /掲載URL/);
+    }
+    assert.equal(calls, 1);
+  }
+});
+
 Deno.test("free replay verifies the missing tab once, consolidates unverified occurrences and preserves later line witnesses", async () => {
   const quote = "保存資料だけでは、現在の提供状況を確認できません。";
   const hidden = "**公式ページ**と案内しているが、運営者は未確認です。 https://unread.test/";

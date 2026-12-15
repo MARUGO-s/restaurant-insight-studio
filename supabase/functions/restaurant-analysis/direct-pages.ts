@@ -207,8 +207,31 @@ function browserRunConfig({ accountId, token, beforeDispatch }: BrowserRunConfig
 type BrowserResult = {
   success?: boolean;
   meta?: { finalUrl?: string; status?: number; title?: string; redirectChain?: { url: string; headers?: Record<string, string> }[] };
-  result?: { selector: string; results: { text: string; html?: string; height: number; width: number }[] }[];
+  result?: { selector: string; results: { text: string; html?: string; height: number; width: number;
+    attributes?: { name: string; value: string }[] }[] }[];
 };
+
+// /scrape returns innerHTML (empty for a link element) and the attributes
+// separately. Keep support for an outer tag, but never choose between two
+// disagreeing representations or between multiple canonical links.
+function renderedCanonicalMatches(result: BrowserResult, url: string) {
+  const groups = result.result?.filter(g => g?.selector === 'link[rel="canonical"]');
+  if (groups?.length !== 1 || !Array.isArray(groups[0].results) || groups[0].results.length !== 1) return false;
+  const tag = groups[0].results[0];
+  if (!tag) return false;
+  const attrs = tag.attributes;
+  if (attrs !== undefined) {
+    if (!Array.isArray(attrs)) return false;
+    const rel = attrs.filter(a => a?.name === "rel"), href = attrs.filter(a => a?.name === "href");
+    if (rel.length !== 1 || rel[0].value !== "canonical" || href.length !== 1 || href[0].value !== url) return false;
+  }
+  if (tag.html) {
+    if (typeof tag.html !== "string") return false;
+    const links = load(tag.html)('link[rel="canonical"]');
+    return links.length === 1 && links.attr("href") === url;
+  }
+  return attrs !== undefined;
+}
 
 function scrapedElements(result: BrowserResult, selector: string) {
   const group = result.result?.find((entry) => entry?.selector === selector);
@@ -292,11 +315,8 @@ async function renderPage(page: DirectPage, get: typeof fetch, config: BrowserRu
       return unavailable(typeof meta?.status === "number" ? `ページがHTTP ${meta.status}を返しました` : "ページの応答を確認できませんでした");
     }
     if (!Array.isArray(result.result)) return unavailable("表示本文を受け取れませんでした");
-    if (kind === "tabelog-menu") {
-      const tags = scrapedElements(result, 'link[rel="canonical"]');
-      if (tags.length !== 1 || !tags[0].html || load(tags[0].html)('link[rel="canonical"]').attr("href") !== url) {
-        return unavailable("メニューの掲載URLを確認できませんでした");
-      }
+    if (kind === "tabelog-menu" && !renderedCanonicalMatches(result, url)) {
+      return unavailable("メニューの掲載URLを確認できませんでした");
     }
     // The service can leave meta.title empty even when the page rendered.
     const title = [meta.title, ...scrapedElements(result, "title").map((entry) => entry.text), ...visibleText(result, "h1")]
@@ -815,19 +835,30 @@ export async function checkTabelogMenus(input: Parameters<typeof menuTargets>[0]
   const attempted = targets.map(t => t.url);
   // Persist the reservation before network I/O, including failed/interrupted
   // checks. Never use a receipt across drafts or accept an unrequested tab.
+  let previous: DirectPage[] = [];
   if (saved !== undefined) {
-    if (saved?.version !== 1 || saved.originalHash !== origin.originalHash || saved.costId !== origin.costId
+    if ((saved?.version !== 1 && saved?.version !== 2) || saved.originalHash !== origin.originalHash || saved.costId !== origin.costId
       || saved.responseId !== origin.responseId || JSON.stringify(saved.attempted) !== JSON.stringify(attempted)
       || !Array.isArray(saved.pages)) return [];
-    return targets.flatMap(t => saved.pages.filter(p => matchesMenu(p, t)).slice(0, 1));
+    previous = targets.flatMap(t => saved.pages.filter(p => matchesMenu(p, t)).slice(0, 1));
+    // The v1 browser parser could not read canonical link attributes. Permit
+    // one browser-only pass for missing tabs, never a second direct GET.
+    if (saved.version !== 1 || previous.length !== saved.pages.length || previous.length === targets.length
+      || !renderer || !browserRunConfig(renderer)) return previous;
   }
-  const key = { version: 1, ...origin, attempted };
-  await checkpoint({ menuCheck: { ...key, pages: [] } });
+  const pending = targets.filter(t => !previous.some(p => p.url === t.url));
+  const key = { version: 2, ...origin, attempted, ...(saved ? { priorCheck: saved } : {}) };
+  await checkpoint({ menuCheck: { ...key, pages: previous } });
   const deadline = browserTiming.now() + PAGE_COLLECTION_BUDGET_MS;
-  const results = await Promise.all(attempted.map(url => fetchPage("tabelog-menu", url, get)));
+  const results: DirectPage[] = saved
+    ? pending.map(({ url }) => ({ kind: "tabelog-menu", url, status: "unavailable", reason: "旧形式では照合できませんでした" }))
+    : await Promise.all(pending.map(t => fetchPage("tabelog-menu", t.url, get)));
   await createBrowserFallbacks(get, renderer, deadline, browserTiming)(results);
-  const verified = results.filter((p, i) => matchesMenu(p, targets[i]));
-  await checkpoint({ menuCheck: { ...key, pages: verified } });
+  const verified = [...previous, ...results.filter((p, i) => matchesMenu(p, pending[i]))];
+  const failures = results.flatMap((p, i) => verified.includes(p) ? [] : [{
+    url: pending[i].url, reason: p.reason ?? "店名・メニューの種類・価格を照合できませんでした",
+  }]);
+  await checkpoint({ menuCheck: { ...key, pages: verified, failures, checkedAt: new Date().toISOString() } });
   return verified;
 }
 
