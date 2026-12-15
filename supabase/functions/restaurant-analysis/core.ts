@@ -8,6 +8,8 @@ import { referenceChecks, sameDayReview, type PriorLookup } from "./reference-ev
 import { restoreSourceQuotes } from "./projected-sources.ts";
 import { expandReviews, reviewIndex, reviewIndexHash } from "./review-codec.ts";
 import { recoverClaimQuotations } from "./claim-quotation-recovery.ts";
+import { recoverReviewJson } from "./review-json-recovery.ts";
+import { synthesisSchema, decodeStructuredReport, STRUCTURED_REPORT_INSTRUCTIONS } from "./synthesis-schema.ts";
 import { type DirectPage, directPageEvidence, pageEvidenceJson, directPageReceipts, loadDirectPages, tabelogCourseReceiptPath, tabelogTargets, verifyTabelogCourseSources, type CoursePage, MAX_HOTPEPPER_COURSES, hotpepperTargets, readHotpepperListing, verifyHotpepperCourses, legacyPageTargets, verifyLegacyPages, linkedPageTargets, verifyLinkedPages } from "./direct-pages.ts";
 import { googleMapsPlacePath } from "./google-maps-profile.ts";
 import { issueQuestionShare } from "./question-share-issuance.mjs";
@@ -119,6 +121,7 @@ function evidenceText(text: string, known: Set<string> | Map<string, string>) {
 // This is independent of the existing Q numbering and its saved hashes.
 function linkLineIndex(agents: Agent[], notes: string[], known: Map<string, string>) {
   const lines = new Map<string, [string, string]>();
+  const originals = new Map<string, string>();
   const reserved = new Set(agents.flatMap(a => a.text.match(/L\d+_\d+/g) ?? []));
   const marked = notes.map((note, n) => {
     let fenced = false;
@@ -135,10 +138,11 @@ function linkLineIndex(agents: Agent[], notes: string[], known: Map<string, stri
       const shown = masked ? evidenceText(claim, known) : claim;
       if (masked && (claim.includes(HIDDEN_URL) || /SRC\d+/.test(claim))) return line;
       lines.set(id, [agents[n].id, shown]);
+      originals.set(id, claim);
       return line.replace(claim, () => id + ":" + claim);
     }).join("\n");
   });
-  return { marked, lines };
+  return { marked, lines, originals };
 }
 
 // Reconstruct a *private*, byte-exact witness for a quotation of the prompt.
@@ -846,12 +850,20 @@ function contextFor(name: string, url: string, group: string | null, sites: Site
   const targets = sites.map((site) => `- ${site.name}: ${site.url || "店名から検索。他サイトの情報で代用しない"}`).join("\n");
   return `店舗名: ${name}\n基準となる公式サイト/店舗URL: ${url}\n店舗グループ: ${group || "未指定"}\n調査するグルメサイト（以下の一覧だけを個別調査）:\n${targets}\n調査日: ${new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", dateStyle: "long" }).format(new Date())}${focusContext(researchFocus)}${referencePrompt ?? ""}`;
 }
-function parseIntegratedReport(text: string): { critique: string; report: Record<string, unknown> } {
+function parseIntegratedReport(text: string): { critique: string; report: Record<string, unknown>; structuralRecovery?: Omit<NonNullable<ReturnType<typeof recoverReviewJson>>, "text"> } {
   const invalid = () => new Error("統合レポートの形式が不完全だったため保存できませんでした。途中のJSONを完成レポートとして表示していません。今回のAPI利用量は料金画面で確認できます。");
   let output: any;
-  try { output = JSON.parse(text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")); }
-  catch { throw invalid(); }
+  let structuralRecovery: Omit<NonNullable<ReturnType<typeof recoverReviewJson>>, "text"> | undefined;
+  const raw = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  try { output = JSON.parse(raw); }
+  catch {
+    const recovered = recoverReviewJson(raw);
+    if (!recovered) throw invalid();
+    const { text: repaired, ...audit } = recovered;
+    output = JSON.parse(repaired); structuralRecovery = audit;
+  }
   const object = (value: unknown): value is Record<string, any> => !!value && typeof value === "object" && !Array.isArray(value);
+  try { output = decodeStructuredReport(output); } catch { throw invalid(); }
   const string = (value: unknown): value is string => typeof value === "string";
   const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every(string);
   const report = output?.report;
@@ -871,7 +883,7 @@ function parseIntegratedReport(text: string): { critique: string; report: Record
       && strings(section.columns) && row.length === section.columns.length))) return false;
     return true;
   })) throw invalid();
-  return { critique: output.critique, report };
+  return { critique: output.critique, report, ...(structuralRecovery ? { structuralRecovery } : {}) };
 }
 const REQUIRED_REPORT_SECTIONS = ["scope", "positioning", "listings", "menu", "conversion", "voices", "competition", "uncertainties", "execution", "measurement"];
 class ReportQualityError extends Error {
@@ -1265,6 +1277,7 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   const prepared = preparedPages(savedOutput.hotpepperEvidence);
   const index = sourceIndex(agents, prepared);
   let quoteRefs = new Map<number, string>();
+  const pinnedMaskedLines = new Map<number, { agentId: string; shown: string; original: string }>();
   if (integrated.requiredReportVersion === 3) {
     try {
       if (Array.isArray(report.claimReviews) && report.claimReviews.some((r: unknown) => Array.isArray(r) && typeof r[0] === "string" && /^L\d+_\d+$/.test(r[0]))) {
@@ -1272,9 +1285,17 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
           throw new Error("URLを含む引用行の元資料を照合できませんでした。");
         }
         const known = new Map(index.map((url, i) => [url, "SRC" + (i + 1)]));
-        const { lines } = linkLineIndex(agents, reviewIndex(agents, true).notes, known);
-        for (const row of report.claimReviews) {
-          if (Array.isArray(row) && lines.has(row[0])) row[0] = lines.get(row[0]);
+        const { lines, originals } = linkLineIndex(agents, reviewIndex(agents, true).notes, known);
+        for (const [i, row] of report.claimReviews.entries()) {
+          if (Array.isArray(row) && lines.has(row[0])) {
+            const [agentId, shown] = lines.get(row[0])!;
+            const original = originals.get(row[0])!;
+            // This ID identifies an exact pinned line even if the same prose
+            // appears elsewhere. Keep its hidden URL private and unverified.
+            if (shown.includes(HIDDEN_URL) && !original.includes(HIDDEN_URL)
+              && evidenceText(original, known) === shown) pinnedMaskedLines.set(i, { agentId, shown, original });
+            row[0] = [agentId, shown];
+          }
         }
       }
       quoteRefs = await expandReviews(report, agents, savedOutput.reviewIndexHash);
@@ -1389,6 +1410,11 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   const quotationRecovery = integrated.requiredReportVersion === 3 ? recoverClaimQuotations(report, agents) : undefined;
   if (quotationRecovery) report = quotationRecovery.report;
   const masked = integrated.requiredReportVersion === 3 ? await maskedClaimOriginals(report, agents, index, savedOutput) : new Map<number, string>();
+  for (const [i, witness] of pinnedMaskedLines) {
+    const row = (report.claimReviews as any[])[i];
+    if (row?.agentId === witness.agentId && row.claim === witness.shown
+      && ["conditional", "unverified", "rejected"].includes(row.decision)) masked.set(i, witness.original);
+  }
   const checkIntegrity = () => {
     if (integrated.requiredReportVersion !== 3) return undefined;
     try {
@@ -1421,6 +1447,8 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   // Derive provenance from the metered response, never from generated report text.
   const model = integrated.model ?? input.synthesisModel;
   if (model) qualityGate.model = model;
+  if (parsed.structuralRecovery) qualityGate.structuralRecovery = { version: 1, ...parsed.structuralRecovery,
+    originalSha256: originalHash, contentPreserved: true, additionalGenerations: 0 };
   if (saved?.savedResearch) qualityGate.savedResearch = { mode: "saved", references: saved.savedResearch, freshXSearch: false };
   if (references.length) qualityGate.referenceChecks = { version: 1, additionalGenerations: 0,
     pages: references.filter(p => observedSources.includes(p.url)).map(p => p.kind === "prior_review" ? p :
@@ -1492,6 +1520,7 @@ const SYNTHESIS_OUTPUT_TOKENS = 64_000;
 const OPENAI_RESPONSE_ID = /^resp_[a-zA-Z0-9_-]{1,180}$/;
 
 type SynthesisContinuation = {
+  wireFormat?: "structured_v1";
   reviewIndexHash?: string;
   version: 1; text: string; toolSources: string[]; costId: string; responseId: string; count: number;
 };
@@ -1507,7 +1536,10 @@ function synthesisContinuation(output: any): SynthesisContinuation | null {
 
 function synthesisPayload(input: any, agents: Agent[], repairFeedback: string, continuation: SynthesisContinuation | null = null,
   pages: CoursePage[] = [], extendedQuotes = true) {
-  const initialPrompt = buildSynthesisPrompt(input, agents, continuation ? "" : repairFeedback, pages, extendedQuotes);
+  const structured = !continuation && input.mode !== "merge";
+  const structuredWire = structured || continuation?.wireFormat === "structured_v1" || !!continuation && /"formatVersion"\s*:\s*"structured_v1"/.test(continuation.text);
+  const initialPrompt = buildSynthesisPrompt(input, agents, continuation ? "" : repairFeedback, pages, extendedQuotes)
+    + (structuredWire ? STRUCTURED_REPORT_INSTRUCTIONS : "");
   // An in-flight pre-codec fragment may stop in the middle of an object.
   const legacy = continuation && input.mode !== "merge" && !continuation.reviewIndexHash
     ? "この保存済み原稿の審査欄は旧形式を維持する。先の配列行の指定は使わず、claimReviewsは各行を{agentId,claim,decision,reason,sources}（claimは番号なしの原文）、productReviewsは各行を{id,status,reason,sources}のJSONオブジェクトとし、訂正時のみcorrectedに全5項目を入れる。"
@@ -1522,6 +1554,12 @@ function synthesisPayload(input: any, agents: Agent[], repairFeedback: string, c
   // Preserve the cache policy of continuations which may still be able to
   // reuse an existing prefix, including answers started before this release.
   return { model: synthesisModelFor(input), ...(!continuation ? SINGLE_USE_INPUT : {}), reasoning: { effort: continuation && input.mode === "merge" ? "low" : "medium" }, input: messages,
+    // A continuation is a suffix, not a standalone JSON object. Preserve that
+    // contract for already capped drafts; constrain only initial generations.
+    ...(!continuation ? { text: { format: structured ? synthesisSchema([
+      ...reviewIndex(agents, extendedQuotes).quotes.keys(),
+      ...linkLineIndex(agents, reviewIndex(agents, extendedQuotes).notes, new Map(sourceIndex(agents, pages).map((url, i) => [url, "SRC" + (i + 1)]))).lines.keys(),
+    ], agents.flatMap(a => (a.menuInventory ?? []).map(p => p.id)), ["official", "market", "social", ...input.selectedSites.map((s: SiteTarget) => s.id)], !!normalizeResearchFocus(input.researchFocus)) : { type: "json_object" } } } : {}),
     tools: [{ type: "web_search" }], include: [SYNTHESIS_SOURCES], max_output_tokens: SYNTHESIS_OUTPUT_TOKENS };
 }
 
@@ -1621,7 +1659,9 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
       throw continuationUnavailable();
     }
     savedOutput.reviewIndexHash = pin;
-    await meter.checkpoint?.({ backgroundSynthesisPending: true, sourceIndex: index, ...(pin ? { reviewIndexHash: pin } : {}),
+    if (!previous) savedOutput.synthesisWireFormat = "structured_v1";
+    await meter.checkpoint?.({ backgroundSynthesisPending: true, sourceIndex: index,
+      ...(savedOutput.synthesisWireFormat ? { synthesisWireFormat: savedOutput.synthesisWireFormat } : {}), ...(pin ? { reviewIndexHash: pin } : {}),
       ...(savedOutput.hotpepperEvidence ? { hotpepperEvidence: savedOutput.hotpepperEvidence } : {}) });
     savedOutput.sourceIndex = index;
   } else if (!pending) await meter.checkpoint?.({ backgroundSynthesisPending: true });
@@ -1692,6 +1732,7 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
     const checkpoint = { backgroundSynthesisPending: false, requiredReportVersion: 3,
       ...(stop ? { stoppedContinuationId: data.id } : {}),
       synthesisContinuation: { version: 1, text, toolSources, costId, responseId: data.id, count,
+        ...((savedOutput.synthesisWireFormat === "structured_v1" || previous?.wireFormat === "structured_v1") ? { wireFormat: "structured_v1" as const } : {}),
         ...(savedOutput.reviewIndexHash ? { reviewIndexHash: savedOutput.reviewIndexHash } : {}) } };
     await meter.checkpoint?.(checkpoint);
     if (stop) {

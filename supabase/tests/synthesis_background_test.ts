@@ -453,6 +453,9 @@ Deno.test("ordinary synthesis submits once and polls the same background respons
       assert.equal(url.pathname, "/v1/responses");
       const payload = JSON.parse(String(init?.body));
       assert.equal(payload.model, synthesisModel);
+      assert.equal(payload.text.format.type, "json_schema");
+      assert.equal(payload.text.format.strict, true);
+      assert.equal(payload.text.format.schema.properties.report.properties.claimReviews.type, "object");
       assert.equal(payload.max_output_tokens, 64_000);
       assert.deepEqual(payload.reasoning, { effort: "medium" });
       assert.equal(payload.background, true);
@@ -527,6 +530,49 @@ function providerSegment(id: string, status: "queued" | "incomplete" | "complete
   });
 }
 
+Deno.test("structured output passes pinned quotation and quality gates, then replays the original draft without another request", async () => {
+  const marketNote = { ...market, text: "掲載された利用条件を現場で照合する必要がある。" };
+  const jobs = research.map(j => j.job_key === "market" ? { ...j, output: marketNote } : j);
+  const d = fakeDatabase([], jobs);
+  let posts = 0, gets = 0, text = "";
+  await withProvider(async (_target, init) => {
+    if (init?.method === "POST") {
+      posts++;
+      const schema = JSON.parse(String(init.body)).text.format.schema.properties.report.properties;
+      const ids = schema.claimReviews.required;
+      assert.ok(ids.includes("Q1"));
+      const report: any = withIntegrityReviews(qualityReport(), [marketNote, gourmet, social]);
+      report.claimReviews = Object.fromEntries(ids.map((id: string) => [id, id === "Q1" ? { decision: "unverified", reason: "現場条件は未確認", sources: [] } : null]));
+      report.literalClaimReviews = [gourmet, social].map(a => ({ citation: { agentId: a.id, claim: a.text }, decision: "unverified", reason: "個別根拠未取得", sources: [] }));
+      report.productReviews = {};
+      report.webSources = [];
+      report.researchCoverage = Object.fromEntries(report.researchCoverage.map(({ targetId, ...row }: any) => [targetId, row]));
+      report.detailSections = Object.fromEntries(report.detailSections.map(({ id, ...row }: any) => [id, row]));
+      report.additionalSections = [];
+      text = JSON.stringify({ formatVersion: "structured_v1", critique: "未確認事項を区別する", report });
+      assert.equal(d.saved.synthesisWireFormat, "structured_v1");
+      return providerResponse("queued");
+    }
+    gets++;
+    return providerSegment(responseId, "completed", text);
+  }, async () => {
+    await d.execute(1);
+    await d.execute(1);
+    const finish = d.calls.filter(c => c.name === "restaurant_insight_finish_job").at(-1)!.args;
+    assert.equal(finish.p_error, null);
+    assert.equal(finish.p_output.synthesisDraft.text, text);
+    const report = JSON.parse(finish.p_output.report_row.report);
+    assert.equal(report.qualityGate.version, 3);
+    assert.equal(report.claimReviews[0].claim, marketNote.text);
+    assert.equal(report.detailSections.length, 10);
+    await d.execute(2);
+    assert.equal(posts, 1);
+    assert.equal(gets, 1);
+    assert.equal(d.costs.length, 1);
+    assert.equal(d.saved.synthesisDraft.text, text);
+  });
+});
+
 Deno.test("output caps continue the same Astra draft through background polls and preserve exact JSON boundaries", async () => {
   const d = fakeDatabase();
   const ids = [responseId, "resp_continuation_two", "resp_continuation_three"];
@@ -548,6 +594,7 @@ Deno.test("output caps continue the same Astra draft through background polls an
       assert.equal(url.pathname, "/v1/responses");
       const payload = JSON.parse(String(init.body));
       requestedModels.push(payload.model);
+      assert.equal(payload.text?.format?.type, post ? undefined : "json_schema");
       assert.deepEqual(payload.prompt_cache_options, post ? undefined : { mode: "explicit" });
       assert.equal(payload.model, synthesisModel);
       assert.equal(payload.max_output_tokens, 64_000);
