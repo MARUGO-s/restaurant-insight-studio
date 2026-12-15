@@ -261,15 +261,18 @@ function RunProgress({ run, state, polling, retrying, busy, notice, onRetry, onR
     });
   const failed = state?.status === "failed";
   const regenerationAvailable = !isMerge && failed && state?.canRegenerateSynthesis === true && !!state.synthesisRevision;
+  const synthesisError = regenerationAvailable && jobs.find(job => job.key === "synthesis")?.error;
+  const failureDetail = synthesisError && (!state?.error || state.error === synthesisError)
+    ? null : state?.error || "完了しなかった調査があります。";
   const done = jobs.filter((job) => job.status === "done").length;
   const statusNames = { pending: "待機中", running: "調査中", done: "完了", failed: "未完了" };
   return <section className={`panel durable-progress ${failed ? "has-failure" : ""}`} aria-label={isMerge ? "統合の進行状況" : "解析の進行状況"}>
-    <header><div><span className="panel-kicker">{isMerge ? "MERGED REPORT" : "RESEARCH PROGRESS"}</span><h3>{failed ? (isMerge ? "統合が未完了です" : "未完了の調査があります") : notice ? "状況を確認しています" : isMerge ? "保存レポートを突き合わせ、1本にまとめています" : state?.progressStage === "checking" ? "反証を確認し、総合レポートを作成しています" : "専門AIが調査を進めています"}</h3><p>{run.storeName || "店舗分析"} · 経過 {elapsedLabel} · {done}/{jobs.length}段階完了{model && <> · 総合レポート {model.name}（{model.version}）</>}</p></div>
+    <header><div><span className="panel-kicker">{isMerge ? "MERGED REPORT" : "RESEARCH PROGRESS"}</span><h3>{failed ? (isMerge ? "統合が未完了です" : regenerationAvailable ? "総合レポートの確認で止まっています" : "未完了の調査があります") : notice ? "状況を確認しています" : isMerge ? "保存レポートを突き合わせ、1本にまとめています" : state?.progressStage === "checking" ? "反証を確認し、総合レポートを作成しています" : "専門AIが調査を進めています"}</h3><p>{run.storeName || "店舗分析"} · 経過 {elapsedLabel} · {done}/{jobs.length}段階完了{model && <> · 総合レポート {model.name}（{model.version}）</>}</p></div>
       <div className="run-stop-actions">{polling && <i className="spinner large"/>}
         <button type="button" className="run-check-button run-stop" disabled={busy || retrying || stopping || state?.status === "done"} onClick={onStop}>{stopping ? "中止を確認中…" : "中止してクリア"}</button>
       </div>
     </header>
-    <p className="run-guidance">{isMerge ? "新しいレポートの統合には OpenAI gpt-6.3-astra を使います。画面を閉じても処理は続き、同じアカウントで開くと進行状況を確認できます。完了すると「統合版」タブに保存されます。" : savedMode
+    <p className="run-guidance">{regenerationAvailable ? <>{savedMode && "Xの調査には保存資料のみを使用し、有料のGrok APIは使っていません。"}「進行状況を再確認」で最新の状態を表示できます。</> : isMerge ? "新しいレポートの統合には OpenAI gpt-6.3-astra を使います。画面を閉じても処理は続き、同じアカウントで開くと進行状況を確認できます。完了すると「統合版」タブに保存されます。" : savedMode
       ? "同じ店舗のGrok Botレポートと過去のX調査記録を確認します。資料が不足しても有料のGrok APIは使いません。画面を閉じても解析は続きます。"
       : "調査結果は段階ごとに保存されます。画面を閉じても調査は続きます。有料のGrok APIで直近と過去を分けてXを調査するため、再試行を含めて30分以上かかる場合があります。"}</p>
     <ResearchFocusNote text={state?.researchFocus ?? run.researchFocus}/>
@@ -282,7 +285,15 @@ function RunProgress({ run, state, polling, retrying, busy, notice, onRetry, onR
       return <li key={job.key} className={`run-job ${job.status}`}><span className="run-job-mark" aria-hidden="true">{job.status === "done" ? "✓" : index + 1}</span><div><b>{job.label || RUN_STAGES[index].label}</b><small>{continuationCount > 0 ? `執筆を継続中（${continuationCount}回目）` : statusLabel}{continuationCount === 0 && job.attempts > 0 ? ` · 試行 ${job.attempts}/${job.maxAttempts}回` : ""}</small>{job.note && <p className="job-note">{job.note}</p>}{job.error && <p>{job.status === "running" || job.status === "pending" ? "前回の試行: " : ""}{job.error}</p>}</div></li>;
     })}</ol>
     <DirectPageStatus pages={state?.jobs?.find((job) => job.key === "gourmet")?.directPages}/>
-    {failed && <div className="run-failure-note"><b>完成済みの調査結果を保持しています。</b><p>{state?.error || "完了しなかった調査があります。"}</p><p>{regenerationAvailable ? "保存済み応答の再確認では、新しいAI生成を行いません。統合を作り直す場合だけ、別途確認のうえ追加API料金が発生します。完了済みの4つの工程は再実行しません。" : "再開すると、同じ解析の未完了の調査を再試行します。再試行分のAPI料金が発生する場合があります。"}この解析を閉じても、保存済みの調査結果や料金記録は削除されません。</p></div>}
+    {failed && <div className="run-failure-note">
+      <b>{regenerationAvailable ? "完了した4工程の調査結果をそのまま使えます。" : "完成済みの調査結果を保持しています。"}</b>
+      {failureDetail && <p>{failureDetail}</p>}
+      {regenerationAvailable ? <>
+        <p>「保存済み応答を再確認」では、AIを呼び出さずに同じ原稿を点検します。新しい根拠がなければ、同じ箇所で止まることがあります。</p>
+        <p>「統合だけ作り直す」では、追加API料金への同意後、AIが調査結果を使って総合レポートだけを再作成します。</p>
+      </> : <p>再開すると、同じ解析の未完了の調査を再試行します。再試行分のAPI料金が発生する場合があります。</p>}
+      <p>この解析を閉じても、保存済みの調査結果や料金記録は削除されません。</p>
+    </div>}
     <div className="run-actions">{failed && <button type="button" className="primary-button" disabled={busy || polling || retrying || !!notice} onClick={onRetry}>{retrying ? "再開を確認しています…" : regenerationAvailable ? "保存済み応答を再確認（追加生成なし）" : "未完了の調査を再開"}</button>}{regenerationAvailable && !busy && !polling && !retrying && !notice && <button type="button" className="run-check-button" onClick={onRegenerate}>統合だけ作り直す（追加API料金）</button>}{!polling && <button type="button" className="run-check-button" disabled={busy || retrying} onClick={onCheck}>進行状況を再確認</button>}{failed && <button type="button" className="run-check-button" disabled={busy || polling || retrying || !!notice} onClick={onClose}>この解析を閉じて新しく分析</button>}</div>
   </section>;
 }

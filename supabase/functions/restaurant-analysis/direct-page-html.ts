@@ -2,7 +2,7 @@ import { load, type CheerioAPI } from "npm:cheerio@1.1.2/slim";
 import { extractGoogleMapsHtml, MAPS_ADDRESS_SELECTOR, MAPS_NAME_SELECTOR } from "./google-maps-profile.ts";
 import { extractRenderedTabelogCourseDetail, extractTabelogCourseDetail, TABELOG_COURSE_DETAIL_SELECTORS } from "./tabelog-course-detail.ts";
 
-export type DirectPageKind = "official" | "tabelog-store" | "tabelog-courses" | "tabelog-course-detail" | "google-maps";
+export type DirectPageKind = "official" | "tabelog-store" | "tabelog-courses" | "tabelog-course-detail" | "tabelog-menu" | "google-maps";
 type ExcerptLimits = { truncated: boolean };
 type PageExcerpt = { title: string; text: string; truncated?: boolean; officialHomepage?: string };
 type CaptureCourseLink = (href: string, hasDishCountConflict: boolean) => void;
@@ -150,6 +150,15 @@ function pageExcerpt(title: string, text: string | null, limits: ExcerptLimits):
   return limits.truncated ? { ...excerpt, truncated: true } : excerpt;
 }
 
+const MENU_ITEMS = ".rstdtl-menu-lst__info";
+// Ignore booking widgets, footer links and unrelated page text. A menu tab
+// needs a real menu entry with a price, not just a title or navigation bar.
+function menuExcerpt(title: string, items: string[], limits: ExcerptLimits) {
+  const entries = items.map(item => lines(item).join("\n")).filter(Boolean);
+  if (!entries.some(item => item.length >= 8 && /[ぁ-んァ-ン一-龠a-z]/i.test(item) && /(?:[￥¥]\s*\d|[\d,]+\s*円)/.test(item.normalize("NFKC")))) return null;
+  return pageExcerpt(title, entries.join("\n\n"), limits);
+}
+
 // The listing's specifically labeled field is an independent website assertion.
 // Do not follow it, copy body links, or add it to public report receipts.
 function attachHomepage(page: PageExcerpt | null, links: string[]) {
@@ -173,6 +182,11 @@ export function extractDirectPage(
   $("h1, h2, h3, h4, h5, h6, p, li, dt, dd").before("\n").after("\n");
 
   const limits = { truncated: false };
+  if (kind === "tabelog-menu") {
+    const canonical = $('link[rel="canonical"]');
+    if (!expectedUrl || canonical.length !== 1 || canonical.attr("href") !== expectedUrl) return null;
+    return menuExcerpt(title, $(MENU_ITEMS).map((_, item) => $(item).text()).get(), limits);
+  }
   const text = kind === "tabelog-store" ? storeText($, limits) : kind === "tabelog-courses" ? courseText($, limits, capture) : officialText($, limits);
   const page = pageExcerpt(title, text, limits);
   if (kind !== "tabelog-store") return page;
@@ -181,6 +195,7 @@ export function extractDirectPage(
 }
 
 export function renderedPageSelectors(kind: DirectPageKind): string[] {
+  if (kind === "tabelog-menu") return ["body", MENU_ITEMS];
   if (kind === "google-maps") return ["body", MAPS_NAME_SELECTOR, MAPS_ADDRESS_SELECTOR];
   if (kind === "tabelog-store") return ["body", ".rstinfo-table tr"];
   if (kind === "tabelog-courses") return ["body", ".rstdtl-course-list"];
@@ -256,6 +271,7 @@ export function extractRenderedDirectPage(
     const text = line(item.text);
     return text !== "" && visibleBody.includes(text);
   });
+  if (kind === "tabelog-menu") return menuExcerpt(title, visibleItems.map(item => item.text), limits);
   const text = kind === "tabelog-store"
     ? renderedStoreText(visibleItems.map(({ text }) => text), limits)
     : renderedCourseText(visibleItems, limits, capture);

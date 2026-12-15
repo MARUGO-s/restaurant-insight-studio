@@ -101,6 +101,7 @@ function courseLinkCollector(kind: DirectPageKind, url: URL) {
 }
 
 function samePage(kind: DirectPageKind, initial: URL, candidate: URL | null) {
+  if (kind === "tabelog-menu") return candidate?.href === initial.href;
   if (kind === "google-maps") {
     const path = googleMapsPlacePath(initial);
     return !!path && googleMapsPlacePath(candidate) === path;
@@ -206,8 +207,31 @@ function browserRunConfig({ accountId, token, beforeDispatch }: BrowserRunConfig
 type BrowserResult = {
   success?: boolean;
   meta?: { finalUrl?: string; status?: number; title?: string; redirectChain?: { url: string; headers?: Record<string, string> }[] };
-  result?: { selector: string; results: { text: string; html?: string; height: number; width: number }[] }[];
+  result?: { selector: string; results: { text: string; html?: string; height: number; width: number;
+    attributes?: { name: string; value: string }[] }[] }[];
 };
+
+// /scrape returns innerHTML (empty for a link element) and the attributes
+// separately. Keep support for an outer tag, but never choose between two
+// disagreeing representations or between multiple canonical links.
+function renderedCanonicalMatches(result: BrowserResult, url: string) {
+  const groups = result.result?.filter(g => g?.selector === 'link[rel="canonical"]');
+  if (groups?.length !== 1 || !Array.isArray(groups[0].results) || groups[0].results.length !== 1) return false;
+  const tag = groups[0].results[0];
+  if (!tag) return false;
+  const attrs = tag.attributes;
+  if (attrs !== undefined) {
+    if (!Array.isArray(attrs)) return false;
+    const rel = attrs.filter(a => a?.name === "rel"), href = attrs.filter(a => a?.name === "href");
+    if (rel.length !== 1 || rel[0].value !== "canonical" || href.length !== 1 || href[0].value !== url) return false;
+  }
+  if (tag.html) {
+    if (typeof tag.html !== "string") return false;
+    const links = load(tag.html)('link[rel="canonical"]');
+    return links.length === 1 && links.attr("href") === url;
+  }
+  return attrs !== undefined;
+}
 
 function scrapedElements(result: BrowserResult, selector: string) {
   const group = result.result?.find((entry) => entry?.selector === selector);
@@ -265,7 +289,8 @@ async function renderPage(page: DirectPage, get: typeof fetch, config: BrowserRu
       headers: { Authorization: `Bearer ${config.token}`, "Content-Type": "application/json" },
       body: JSON.stringify({
         url,
-        elements: (isMaps ? selectors : [...selectors, "title", "h1"]).map((selector) => ({ selector })),
+        elements: (isMaps ? selectors : [...selectors, "title", "h1",
+          ...(kind === "tabelog-menu" ? ['link[rel="canonical"]'] : [])]).map((selector) => ({ selector })),
         allowRequestPattern,
         rejectResourceTypes: ["media", "font", "ping", "websocket", "eventsource"],
         gotoOptions: { waitUntil: "networkidle2", timeout: 12_000 },
@@ -290,6 +315,9 @@ async function renderPage(page: DirectPage, get: typeof fetch, config: BrowserRu
       return unavailable(typeof meta?.status === "number" ? `ページがHTTP ${meta.status}を返しました` : "ページの応答を確認できませんでした");
     }
     if (!Array.isArray(result.result)) return unavailable("表示本文を受け取れませんでした");
+    if (kind === "tabelog-menu" && !renderedCanonicalMatches(result, url)) {
+      return unavailable("メニューの掲載URLを確認できませんでした");
+    }
     // The service can leave meta.title empty even when the page rendered.
     const title = [meta.title, ...scrapedElements(result, "title").map((entry) => entry.text), ...visibleText(result, "h1")]
       .find((value): value is string => typeof value === "string" && !!value.trim());
@@ -762,6 +790,76 @@ export async function verifyTabelogCourseSources(sources: string[], saved: Direc
 
 export function directPageReceipts(pages: DirectPage[]): DirectPageReceipt[] {
   return pages.map(({ kind, url, status, method, title, retrievedAt, reason, truncated }) => ({ kind, url, status, method, title, retrievedAt, reason, truncated }));
+}
+
+const menuName = (value: string) => value.normalize("NFKC").replace(/\s/g, "").toLowerCase();
+const menuTabs = [
+  { path: "dtlmenu/lunch/", label: "ランチ" },
+  { path: "dtlmenu/drink/", label: "ドリンク" },
+  { path: "dtlmenu/", label: "料理" },
+];
+type MenuTarget = { url: string; label: string; name: string };
+
+// Derive every request from the selected, independently read storefront.
+// The model can cite one of these fixed tabs but cannot choose a host/path.
+function menuTargets(input: { storeName: string; selectedSites: { id: string; url: string }[] },
+  missing: string[], pages: DirectPage[]): MenuTarget[] {
+  const sites = input.selectedSites?.filter(s => s.id === "tabelog");
+  if (sites?.length !== 1 || !input.storeName?.trim()) return [];
+  const store = tabelogPath(httpsUrl(sites[0].url));
+  if (!store) return [];
+  const root = "https://tabelog.com" + store + "/";
+  const receipt = pages.find(p => p.kind === "tabelog-store" && p.status === "retrieved"
+    && p.url === root && Number.isFinite(Date.parse(p.retrievedAt ?? "")));
+  const name = receipt?.text?.match(/^店名[：:]\s*([^\n]+)/m)?.[1];
+  if (!name || menuName(name) !== menuName(input.storeName)) return [];
+  return menuTabs.flatMap(({ path, label }) => missing.includes(root + path) ? [{ url: root + path, label, name }] : []);
+}
+
+function matchesMenu(page: DirectPage, target: MenuTarget) {
+  if (page?.kind !== "tabelog-menu" || page.url !== target.url || page.status !== "retrieved"
+    || !Number.isFinite(Date.parse(page.retrievedAt ?? "")) || typeof page.title !== "string"
+    || typeof page.text !== "string" || page.text.trim().length < 8 || !/(?:[￥¥]\s*\d|[\d,]+\s*円)/.test(page.text.normalize("NFKC"))) return false;
+  const title = menuName(page.title);
+  const prefix = menuName(target.name) + "-";
+  return title.startsWith(target.label) && title.split(":").slice(1).join(":").startsWith(prefix) && title.endsWith("|食べログ");
+}
+
+type MenuOrigin = { originalHash: string; costId: string; responseId: string };
+type MenuCheck = MenuOrigin & { version: number; attempted: string[]; pages: DirectPage[] };
+export async function checkTabelogMenus(input: Parameters<typeof menuTargets>[0], missing: string[], pages: DirectPage[],
+  origin: MenuOrigin, saved: MenuCheck | undefined, checkpoint: (value: Record<string, unknown>) => Promise<void>,
+  renderer?: BrowserRunConfig, get: typeof fetch = fetch) {
+  const targets = menuTargets(input, missing, pages);
+  if (!targets.length || !origin.costId || !origin.responseId) return [];
+  const attempted = targets.map(t => t.url);
+  // Persist the reservation before network I/O, including failed/interrupted
+  // checks. Never use a receipt across drafts or accept an unrequested tab.
+  let previous: DirectPage[] = [];
+  if (saved !== undefined) {
+    if ((saved?.version !== 1 && saved?.version !== 2) || saved.originalHash !== origin.originalHash || saved.costId !== origin.costId
+      || saved.responseId !== origin.responseId || JSON.stringify(saved.attempted) !== JSON.stringify(attempted)
+      || !Array.isArray(saved.pages)) return [];
+    previous = targets.flatMap(t => saved.pages.filter(p => matchesMenu(p, t)).slice(0, 1));
+    // The v1 browser parser could not read canonical link attributes. Permit
+    // one browser-only pass for missing tabs, never a second direct GET.
+    if (saved.version !== 1 || previous.length !== saved.pages.length || previous.length === targets.length
+      || !renderer || !browserRunConfig(renderer)) return previous;
+  }
+  const pending = targets.filter(t => !previous.some(p => p.url === t.url));
+  const key = { version: 2, ...origin, attempted, ...(saved ? { priorCheck: saved } : {}) };
+  await checkpoint({ menuCheck: { ...key, pages: previous } });
+  const deadline = browserTiming.now() + PAGE_COLLECTION_BUDGET_MS;
+  const results: DirectPage[] = saved
+    ? pending.map(({ url }) => ({ kind: "tabelog-menu", url, status: "unavailable", reason: "旧形式では照合できませんでした" }))
+    : await Promise.all(pending.map(t => fetchPage("tabelog-menu", t.url, get)));
+  await createBrowserFallbacks(get, renderer, deadline, browserTiming)(results);
+  const verified = [...previous, ...results.filter((p, i) => matchesMenu(p, pending[i]))];
+  const failures = results.flatMap((p, i) => verified.includes(p) ? [] : [{
+    url: pending[i].url, reason: p.reason ?? "店名・メニューの種類・価格を照合できませんでした",
+  }]);
+  await checkpoint({ menuCheck: { ...key, pages: verified, failures, checkedAt: new Date().toISOString() } });
+  return verified;
 }
 
 // Prompt projection only. Factor out verbatim blocks of identical course

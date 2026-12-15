@@ -7,10 +7,11 @@ import { validateReportIntegrity } from "./report-integrity.ts";
 import { referenceChecks, sameDayReview, type PriorLookup } from "./reference-evidence.ts";
 import { restoreSourceQuotes } from "./projected-sources.ts";
 import { expandReviews, reviewIndex, reviewIndexHash } from "./review-codec.ts";
+import { consolidateUnverified } from "./repeated-unverified.ts";
 import { recoverClaimQuotations } from "./claim-quotation-recovery.ts";
 import { recoverReviewJson } from "./review-json-recovery.ts";
 import { synthesisSchema, decodeStructuredReport, STRUCTURED_REPORT_INSTRUCTIONS } from "./synthesis-schema.ts";
-import { type DirectPage, directPageEvidence, pageEvidenceJson, directPageReceipts, loadDirectPages, tabelogCourseReceiptPath, tabelogTargets, verifyTabelogCourseSources, type CoursePage, MAX_HOTPEPPER_COURSES, hotpepperTargets, readHotpepperListing, verifyHotpepperCourses, legacyPageTargets, verifyLegacyPages, linkedPageTargets, verifyLinkedPages } from "./direct-pages.ts";
+import { type DirectPage, directPageEvidence, pageEvidenceJson, directPageReceipts, loadDirectPages, checkTabelogMenus, tabelogCourseReceiptPath, tabelogTargets, verifyTabelogCourseSources, type CoursePage, MAX_HOTPEPPER_COURSES, hotpepperTargets, readHotpepperListing, verifyHotpepperCourses, legacyPageTargets, verifyLegacyPages, linkedPageTargets, verifyLinkedPages } from "./direct-pages.ts";
 import { googleMapsPlacePath } from "./google-maps-profile.ts";
 import { issueQuestionShare } from "./question-share-issuance.mjs";
 import { newReportShareToken } from "../_shared/report-share-token.ts";
@@ -1302,6 +1303,9 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
     }
     catch (error) { throw new ReportQualityError(error instanceof Error ? error.message : "審査原文を照合できません。", []); }
   }
+  // Group only independently pinned occurrences. Keep all following receipt
+  // indices aligned with the final, displayed list.
+  const grouped = quoteRefs.size ? consolidateUnverified(report, quoteRefs) : null;
   const used = resolveEvidenceFields(report, index, savedOutput.sourceIndex);
   let restoredSourceQuotes: number[] = [];
   if (integrated.requiredReportVersion === 3 && Array.isArray(report.claimReviews)
@@ -1394,6 +1398,19 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
     }
   }
 
+  const menus = checkpoint && integrated.requiredReportVersion === 3 && integrated.costId && integrated.responseId
+    && missing.length && JSON.stringify(index) === JSON.stringify(savedOutput.sourceIndex)
+    && savedOutput.reviewIndexHash === await reviewIndexHash(agents, true)
+    ? await checkTabelogMenus(input, unrecorded, agents.find(a => a.id === "gourmet")?.directPages ?? [],
+      { originalHash, costId: integrated.costId, responseId: integrated.responseId }, savedOutput.menuCheck,
+      checkpoint, browserRenderer(checkpoint)) : [];
+  if (menus.length) {
+    observedSources.push(...menus.map(p => p.url));
+    const notice = "食べログのメニュー" + menus.length + "ページは原稿作成後に店舗・掲載URL・本文を照合しました。掲載内容は取得時点のもので、現在の販売や予約の可否は店舗にご確認ください。";
+    (report.limitations as string[]).push(notice);
+    const coverage = Array.isArray(report.researchCoverage) && report.researchCoverage.find(c => c?.targetId === "tabelog");
+    if (typeof coverage?.limitation === "string" && coverage.limitation.trim()) coverage.limitation += " " + notice;
+  }
   const known = new Set(observedSources.map(canonicalSource));
   const recorded = (url: string) => known.has(canonicalSource(url));
   // A supplemental link cannot invalidate an independently traced product.
@@ -1410,7 +1427,8 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   const quotationRecovery = integrated.requiredReportVersion === 3 ? recoverClaimQuotations(report, agents) : undefined;
   if (quotationRecovery) report = quotationRecovery.report;
   const masked = integrated.requiredReportVersion === 3 ? await maskedClaimOriginals(report, agents, index, savedOutput) : new Map<number, string>();
-  for (const [i, witness] of pinnedMaskedLines) {
+  for (const [priorIndex, witness] of pinnedMaskedLines) {
+    const i = grouped?.remap.get(priorIndex) ?? priorIndex;
     const row = (report.claimReviews as any[])[i];
     if (row?.agentId === witness.agentId && row.claim === witness.shown
       && ["conditional", "unverified", "rejected"].includes(row.decision)) masked.set(i, witness.original);
@@ -1456,6 +1474,9 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   if (official) qualityGate.gnaviOfficial = { url: official.url, root: official.root, title: official.title,
     retrievedAt: official.retrievedAt, additionalGenerations: 0 };
   if (supplementary) qualityGate.supplementarySources = supplementary.audit;
+  if (menus.length) qualityGate.menuVerification = { version: 1, additionalGenerations: 0, pages: directPageReceipts(menus) };
+  if (grouped?.groups.length) qualityGate.consolidatedReviews = { version: 1, additionalGenerations: 0,
+    originalSha256: originalHash, groups: grouped.groups };
   if (quoteRefs.size) qualityGate.quoteRefs = Object.fromEntries(quoteRefs);
   if (restoredSourceQuotes.length) qualityGate.restoredSourceQuotes = { indices: restoredSourceQuotes, additionalGenerations: 0 };
   if (masked.size) qualityGate.maskedClaimReviews = { version: 1, indices: [...masked.keys()], additionalGenerations: 0 };
@@ -1474,7 +1495,7 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   if (courseDetailVerification.length) qualityGate.courseDetailVerification = {
     pages: courseDetailVerification.map(({ text: _text, ...receipt }) => receipt), additionalGenerations: 0,
   };
-  const sourceRecovery = { version: 1, status: supplementary || official || corrections || references.length || publicPages.length || courseDetailVerification.length || hpPages.length || planAliases.length ? "recovered" : "unchanged", originalSha256: originalHash,
+  const sourceRecovery = { version: 1, status: menus.length || supplementary || official || corrections || references.length || publicPages.length || courseDetailVerification.length || hpPages.length || planAliases.length ? "recovered" : "unchanged", originalSha256: originalHash,
     costId: integrated.costId, additionalGenerations: 0, corrections: corrections?.corrections ?? [], checkedAt: qualityGate.checkedAt };
   if (corrections) qualityGate.sourceRecovery = { version: 1, correctedLinks: corrections.corrections.length, contentPreserved: true, additionalGenerations: 0 };
   const productInventory = reviewedInventory?.productInventory ?? agents.flatMap(agent => agent.menuInventory ?? []);
