@@ -751,3 +751,38 @@ Deno.test("synthesis prompt explicitly preserves raw Markdown in claim quotation
   const { agents } = fixture();
   assert.match(buildSynthesisPrompt(qualityInput, agents), /claim[^\n]*Markdown[^\n]*\*\*/);
 });
+
+Deno.test("structured_v1 minor quotation slip recovery restores unique punctuation and single-particle slips while rejecting factual edits", () => {
+  const rawCell = "貸切の最低人数は公式「30名様以上」、食べログ選択項目は「20人〜」だが備考に「30名様から」とあり表記ゆれが存在。";
+  const rawWave = "ご注文から出来上がりまで約40～50分（Shinjuku, 2 Chome−5−15）";
+  const agents = [
+    { id: "gourmet", text: `| 項目 | ${rawCell} |\n| 案内 | ${rawWave} |` },
+  ];
+  const run = (claim: string, allowMinorSlip = true) =>
+    recoverClaimQuotations({ claimReviews: [{ agentId: "gourmet", claim, decision: "supported", reason: "確認", sources: [evidenceUrl] }] }, agents, { allowMinorSlip });
+
+  // 1. Single inserted non-factual Japanese particle ("公式は「30名様以上」..." vs "公式「30名様以上」...")
+  const particleSlip = "公式は「30名様以上」、食べログ選択項目は「20人〜」だが備考に「30名様から」とあり表記ゆれが存在。";
+  const r1 = run(particleSlip, true);
+  assert.equal(r1.report.claimReviews[0].claim, "公式「30名様以上」、食べログ選択項目は「20人〜」だが備考に「30名様から」とあり表記ゆれが存在。");
+  assert.equal(r1.corrections.length, 1);
+  assert.equal(r1.corrections[0].kind, "minor_particle_or_punctuation_slip");
+  // Disabled when allowMinorSlip is false (legacy drafts)
+  assert.equal(run(particleSlip, false).corrections.length, 0);
+
+  // 2. Wave-dash / minus / parenthesis width normalization
+  const punctSlip = "ご注文から出来上がりまで約40〜50分(Shinjuku, 2 Chome-5-15)";
+  const r2 = run(punctSlip, true);
+  assert.equal(r2.report.claimReviews[0].claim, rawWave);
+  assert.equal(r2.corrections[0].kind, "punctuation_normalization");
+
+  // 3. Factual, numeric, negation, and multi-edit changes MUST be rejected
+  for (const bad of [
+    "公式「20名様以上」、食べログ選択項目は「20人〜」だが備考に「30名様から」とあり表記ゆれが存在。", // digit change 30 -> 20
+    "公式「30名様以上」、食べログ選択項目は「20人〜」だが備考に「30名様から」とあり表記ゆれが不存在。", // negation kanji 不 inserted
+    "ご注文から出来上がりまで約40～55分（Shinjuku, 2 Chome−5−15）", // digit change 50 -> 55
+    "公式は「30名様以上」、食べログの選択項目は「20人〜」だが備考に「30名様から」とあり表記ゆれが存在。", // 2 particles inserted
+  ]) {
+    assert.equal(run(bad, true).corrections.length, 0, bad);
+  }
+});

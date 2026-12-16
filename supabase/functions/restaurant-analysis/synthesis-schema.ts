@@ -90,7 +90,7 @@ export function mergeSchema() {
 
 export const STRUCTURED_REPORT_INSTRUCTIONS = `\n【API側の出力スキーマ】
 formatVersionはstructured_v1。今回のAPIスキーマのオブジェクト形式を、前述の配列行の記入例より優先する。
-claimReviewsはQ番号・L番号をキーとしたオブジェクト。審査する番号の値は{decision,reason,sources}、審査対象でない番号はnull。同じ番号は1箇所にだけ記載する。番号がない原文（および一文中に確認事実と未確認推論が混在し分割して審査する箇所）のみliteralClaimReviewsに{citation:{agentId,claim},decision,reason,sources}で逐語引用する。番号で審査した同じ原文をliteralClaimReviewsへ重複記載しない。未確認・条件付き・不採用とした主張の文言をconfidence=confirmedの課題のtitle/issue/evidenceに書かず、留保・反論はcounterpointまたはuncertainties章に記載する。
+claimReviewsはQ番号・L番号をキーとしたオブジェクト。審査する番号の値は{decision,reason,sources}、審査対象でない番号はnull。同じ番号は1箇所にだけ記載する。番号がない原文（および一文中に確認事実と未確認推論が混在し分割して審査する箇所）のみliteralClaimReviewsに{citation:{agentId,claim},decision,reason,sources}で逐語引用する。literalClaimReviewsのcitation.claimは専門調査ノートの連続部分文字列を一字一句変えずに転記し、助詞「は・が・の」の補完や波ダッシュ「〜/～」・ハイフン・全角半角の書き換えをしない。番号で審査した同じ原文をliteralClaimReviewsへ重複記載しない。未確認・条件付き・不採用とした主張の文言をconfidence=confirmedの課題のtitle/issue/evidenceに書かず、留保・反論はcounterpointまたはuncertainties章に記載する。
 productReviewsは商品IDをキーとしたオブジェクトで、値は{status,reason,sources,corrected}。訂正項目が1つもない行（confirmed/unverified/rejected）のcorrectedは必ずnullにする。訂正がある行のみstatusをcorrectedにし、correctedの5項目のうち変更しない項目はnull、変更する項目（最低1項目）だけ完全な値にする。
 researchCoverageは対象ID、detailSectionsは必須章IDをキーにしたオブジェクト。対応する内容を各キーの値に書く。追加章だけadditionalSectionsに{id,title,body,columns,rows,sources}を記入する。
 表を作る章はcolumnsの列数とrowsの全行のセル数を必ず一致させる。表がない章はcolumnsとrowsをともに空配列[]にする。webSourcesは[{id:"W1",url:"検索で実際に取得したURL"}]で、実際にsourcesで参照するIDだけを登録し、未使用のIDは登録しない（定義がなければ空配列）。

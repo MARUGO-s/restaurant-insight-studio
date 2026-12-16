@@ -1,7 +1,8 @@
 type AgentText = { id: string; text: string };
 type EmphasisSpan = { start: number; end: number; width: number };
 export type ClaimQuotationCorrection = {
-  path: string; agentId: string; kind: "paired_bold_delimiters" | "paired_emphasis_delimiters";
+  path: string; agentId: string;
+  kind: "paired_bold_delimiters" | "paired_emphasis_delimiters" | "punctuation_normalization" | "minor_particle_or_punctuation_slip";
   originalQuotation: string; restoredQuotation: string;
 };
 
@@ -169,7 +170,106 @@ function projection(text: string) {
 // Only for rejecting literal contradictions, never for accepting evidence.
 export function visibleClaimText(text: string): string { return projection(text).visible; }
 
-export function recoverClaimQuotations(report: Record<string, any>, agents: AgentText[]) {
+// Strictly non-factual Japanese particles and punctuation/whitespace that an LLM
+// can accidentally insert or drop by 1 char when verbatim-copying long table cells.
+// Never includes digits, kanji, katakana, Latin letters, or negation words.
+const SAFE_SLIP_CHAR = /^[はがのをにへとでもや、。・,\s]$/;
+
+function canonicalPunctuationProjection(text: string): { norm: string; starts: number[]; ends: number[] } {
+  let norm = "";
+  const starts: number[] = [];
+  const ends: number[] = [];
+  const mapChar = (ch: string): string => {
+    if (ch === "〜" || ch === "～" || ch === "~") return "~";
+    if (ch === "−" || ch === "‐" || ch === "–" || ch === "—" || ch === "-") return "-";
+    if (ch === "（") return "(";
+    if (ch === "）") return ")";
+    if (ch === "：") return ":";
+    if (ch === "／") return "/";
+    if (ch === "，") return ",";
+    if (ch === "．") return ".";
+    if (ch === "\u3000" || ch === "\t") return " ";
+    return ch;
+  };
+  for (let i = 0; i < text.length;) {
+    const ch = mapChar(text[i]);
+    if (ch === " ") {
+      const start = i;
+      while (i < text.length && mapChar(text[i]) === " ") i++;
+      norm += " ";
+      starts.push(start);
+      ends.push(i);
+    } else {
+      norm += ch;
+      starts.push(i);
+      ends.push(i + 1);
+      i++;
+    }
+  }
+  return { norm, starts, ends };
+}
+
+function recoverMinorSlip(raw: string, claim: string): {
+  restored: string; kind: "punctuation_normalization" | "minor_particle_or_punctuation_slip";
+} | null {
+  if (claim.length < 16 || /https?:\/\//i.test(claim)) return null;
+  const rawProj = canonicalPunctuationProjection(raw);
+  const claimNorm = canonicalPunctuationProjection(claim).norm;
+  if (claimNorm.length < 16) return null;
+
+  // 1. Exact unique match after punctuation/wave-dash/whitespace normalization only.
+  const exactIdx = rawProj.norm.indexOf(claimNorm);
+  if (exactIdx >= 0 && rawProj.norm.indexOf(claimNorm, exactIdx + 1) < 0) {
+    const restored = raw.slice(rawProj.starts[exactIdx], rawProj.ends[exactIdx + claimNorm.length - 1]);
+    if (restored && !/https?:\/\//i.test(restored)) {
+      return { restored, kind: "punctuation_normalization" };
+    }
+  }
+
+  // 2. Single non-factual particle/punctuation insertion or deletion (never substitution).
+  if (claimNorm.length < 20) return null;
+  const mid = Math.floor(claimNorm.length / 2);
+  const leftAnchor = claimNorm.slice(0, mid);
+  const rightAnchor = claimNorm.slice(mid);
+  const matches = new Set<string>();
+
+  const checkWindow = (rStart: number, rEnd: number) => {
+    if (rStart < 0 || rEnd > rawProj.norm.length || rStart >= rEnd) return;
+    const candidate = rawProj.norm.slice(rStart, rEnd);
+    const lenDiff = claimNorm.length - candidate.length;
+    if (Math.abs(lenDiff) !== 1) return;
+    let p = 0;
+    const minLen = Math.min(claimNorm.length, candidate.length);
+    while (p < minLen && claimNorm[p] === candidate[p]) p++;
+    let s = 0;
+    while (s < minLen - p && claimNorm[claimNorm.length - 1 - s] === candidate[candidate.length - 1 - s]) s++;
+    if (p + s !== minLen) return;
+    const extraChar = lenDiff === 1 ? claimNorm[p] : candidate[p];
+    if (!SAFE_SLIP_CHAR.test(extraChar)) return;
+    const restored = raw.slice(rawProj.starts[rStart], rawProj.ends[rEnd - 1]);
+    if (restored && !/https?:\/\//i.test(restored)) matches.add(restored);
+  };
+
+  for (let pos = rawProj.norm.indexOf(leftAnchor); pos >= 0; pos = rawProj.norm.indexOf(leftAnchor, pos + 1)) {
+    checkWindow(pos, pos + claimNorm.length - 1);
+    checkWindow(pos, pos + claimNorm.length + 1);
+  }
+  for (let pos = rawProj.norm.indexOf(rightAnchor); pos >= 0; pos = rawProj.norm.indexOf(rightAnchor, pos + 1)) {
+    const rEnd = pos + rightAnchor.length;
+    checkWindow(rEnd - (claimNorm.length - 1), rEnd);
+    checkWindow(rEnd - (claimNorm.length + 1), rEnd);
+  }
+
+  if (matches.size !== 1) return null;
+  const [restored] = matches;
+  return { restored, kind: "minor_particle_or_punctuation_slip" };
+}
+
+export function recoverClaimQuotations(
+  report: Record<string, any>,
+  agents: AgentText[],
+  options: { allowMinorSlip?: boolean } = {},
+) {
   const candidate = structuredClone(report), corrections: ClaimQuotationCorrection[] = [];
   if (!Array.isArray(candidate.claimReviews)) return { report: candidate, corrections };
   for (const [index, review] of candidate.claimReviews.entries()) {
@@ -180,19 +280,31 @@ export function recoverClaimQuotations(report: Record<string, any>, agents: Agen
     if (raw.includes(claim)) continue;
     const { visible, positions, spans } = projection(raw);
     const at = visible.indexOf(claim);
-    if (at < 0 || visible.indexOf(claim, at + 1) >= 0) continue;
-    let start = positions[at], end = positions[at + claim.length - 1] + 1;
-    const touched = spans.filter(s => s.start < end && s.end > start);
-    if (!touched.length || touched.some(s => start > s.start + s.width || end < s.end - s.width)) continue;
-    start = Math.min(start, ...touched.map(s => s.start));
-    end = Math.max(end, ...touched.map(s => s.end));
-    const restored = raw.slice(start, end);
-    // The mapped raw interval must project back exactly, with no boundary merge.
-    if (projection(restored).visible !== claim) continue;
-    review.claim = restored;
-    corrections.push({ path: `claimReviews[${index}].claim`, agentId: review.agentId,
-      kind: touched.some(s => s.width === 1) ? "paired_emphasis_delimiters" : "paired_bold_delimiters",
-      originalQuotation: claim, restoredQuotation: restored });
+    if (at >= 0 && visible.indexOf(claim, at + 1) < 0) {
+      let start = positions[at], end = positions[at + claim.length - 1] + 1;
+      const touched = spans.filter(s => s.start < end && s.end > start);
+      if (touched.length && !touched.some(s => start > s.start + s.width || end < s.end - s.width)) {
+        start = Math.min(start, ...touched.map(s => s.start));
+        end = Math.max(end, ...touched.map(s => s.end));
+        const restored = raw.slice(start, end);
+        // The mapped raw interval must project back exactly, with no boundary merge.
+        if (projection(restored).visible === claim) {
+          review.claim = restored;
+          corrections.push({ path: `claimReviews[${index}].claim`, agentId: review.agentId,
+            kind: touched.some(s => s.width === 1) ? "paired_emphasis_delimiters" : "paired_bold_delimiters",
+            originalQuotation: claim, restoredQuotation: restored });
+          continue;
+        }
+      }
+    }
+    if (options.allowMinorSlip) {
+      const slip = recoverMinorSlip(raw, claim);
+      if (slip) {
+        review.claim = slip.restored;
+        corrections.push({ path: `claimReviews[${index}].claim`, agentId: review.agentId,
+          kind: slip.kind, originalQuotation: claim, restoredQuotation: slip.restored });
+      }
+    }
   }
   return { report: candidate, corrections };
 }

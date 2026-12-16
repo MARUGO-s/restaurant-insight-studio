@@ -1551,7 +1551,9 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
     : null;
   if (supplementary) report = supplementary.report;
   let reviewedInventory: ReturnType<typeof validateReportIntegrity> | undefined;
-  const quotationRecovery = integrated.requiredReportVersion === 3 ? recoverClaimQuotations(report, agents) : undefined;
+  const quotationRecovery = integrated.requiredReportVersion === 3
+    ? recoverClaimQuotations(report, agents, { allowMinorSlip: parsed.wireFormat === "structured_v1" })
+    : undefined;
   if (quotationRecovery) report = quotationRecovery.report;
   const masked = integrated.requiredReportVersion === 3 ? await maskedClaimOriginals(report, agents, index, savedOutput) : new Map<number, string>();
   for (const [priorIndex, witness] of pinnedMaskedLines) {
