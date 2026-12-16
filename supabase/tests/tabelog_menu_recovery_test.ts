@@ -22,6 +22,7 @@ Deno.test("only a selected and recorded storefront can trigger reads of its own 
   const check = (sources: string[], store = parent, options = input) => checkTabelogMenus(options, sources, [store], origin,
     undefined, async () => { writes++; }, undefined, async () => { calls++; return page(); });
   await check([lunch], { ...parent, text: "店名：テスト店 別館" });
+  await check([lunch], { ...parent, text: "店名：テスト店（別館）" });
   await check([lunch], { ...parent, url: root.replace("12345678", "87654321") });
   await check([lunch], { ...parent, retrievedAt: "invalid" });
   await check([lunch], parent, { ...input, selectedSites: [] });
@@ -29,6 +30,14 @@ Deno.test("only a selected and recorded storefront can trigger reads of its own 
   await check([lunch.replace("12345678", "87654321"), lunch + "?a=b", lunch + "#fake", lunch + "../",
     lunch.replace("tabelog.com", "tabelog.com.fake.test"), root + "dtlmenu/photo/", root + "dtlrvwlst/"]);
   assert.deepEqual([writes, calls], [0, 0]);
+
+  // A storefront with a trailing Latin/ASCII alias like "テスト 店 （TEST SHOP）" matches "テスト 店".
+  const aliasParent = { ...parent, text: "店名：テスト 店 （TEST SHOP）\n住所：東京都" };
+  const aliasTitle = "ランチメニュー : テスト 店 （TEST SHOP） - テスト駅/和食 | 食べログ";
+  const aliasResult = await checkTabelogMenus(input, [lunch], [aliasParent], origin, undefined,
+    async () => { writes++; }, undefined, async () => { calls++; return page(lunch, aliasTitle); });
+  assert.equal(aliasResult.length, 1);
+  assert.equal(aliasResult[0].url, lunch);
 });
 
 Deno.test("wrong store, wrong tab, redirect, empty menu and missing canonical fail closed with no second pass", async () => {

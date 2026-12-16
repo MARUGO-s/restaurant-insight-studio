@@ -16,9 +16,9 @@ export function googleMapsPlacePath(url: URL | null) {
 }
 
 export const MAPS_BROWSER_HOST_PATTERNS = [
-  "^https://(?:www\\.)?google\\.(?:com|co\\.jp)/",
-  "^https://(?:maps|www|ssl)\\.gstatic\\.com/",
-  "^https://maps\\.googleapis\\.com/",
+  "^https://(?:www\\.|consent\\.|apis\\.)?google\\.(?:com|co\\.jp)/",
+  "^https://(?:maps|www|ssl|fonts)\\.gstatic\\.com/",
+  "^https://(?:maps|fonts)\\.googleapis\\.com/",
 ];
 
 function mapsText(value: string) {

@@ -48,8 +48,15 @@ Deno.test("Google Maps tries the same place in a browser after a JavaScript shel
     const request = JSON.parse(String(options?.body));
     assert.equal(request.url, mapsUrl);
     assert.equal(request.waitForSelector.selector, MAPS_ADDRESS_SELECTOR);
+    assert.equal(request.gotoOptions.waitUntil, "domcontentloaded");
+    assert.equal(request.bestAttempt, true);
+    assert.ok(request.rejectResourceTypes.includes("image"));
+    assert.ok(request.actionTimeout > request.waitForSelector.timeout);
     const patterns = request.allowRequestPattern.map((pattern: string) => new RegExp(pattern));
     assert.ok(patterns.some((pattern: RegExp) => pattern.test("https://maps.gstatic.com/maps/")));
+    assert.ok(patterns.some((pattern: RegExp) => pattern.test("https://apis.google.com/js/api.js")));
+    assert.ok(patterns.some((pattern: RegExp) => pattern.test("https://consent.google.com/m")));
+    assert.ok(patterns.some((pattern: RegExp) => pattern.test("https://fonts.googleapis.com/css")));
     assert.ok(!patterns.some((pattern: RegExp) => pattern.test("https://www.google.com.example.test/")));
     return Promise.resolve(rendered(alias.href));
   };

@@ -292,10 +292,18 @@ async function renderPage(page: DirectPage, get: typeof fetch, config: BrowserRu
         elements: (isMaps ? selectors : [...selectors, "title", "h1",
           ...(kind === "tabelog-menu" ? ['link[rel="canonical"]'] : [])]).map((selector) => ({ selector })),
         allowRequestPattern,
-        rejectResourceTypes: ["media", "font", "ping", "websocket", "eventsource"],
-        gotoOptions: { waitUntil: "networkidle2", timeout: 12_000 },
-        waitForSelector: { selector: selectors.at(-1), visible: true, timeout: 4_000 },
-        actionTimeout: 5_000,
+        rejectResourceTypes: isMaps
+          ? ["image", "media", "font", "ping", "websocket", "eventsource"]
+          : ["media", "font", "ping", "websocket", "eventsource"],
+        gotoOptions: isMaps
+          ? { waitUntil: "domcontentloaded", timeout: Math.max(3_000, Math.min(10_000, timeoutMs - 3_000)) }
+          : { waitUntil: "networkidle2", timeout: 12_000 },
+        waitForSelector: {
+          selector: selectors.at(-1),
+          visible: true,
+          timeout: isMaps ? Math.max(2_000, Math.min(7_000, timeoutMs - 4_000)) : 4_000,
+        },
+        actionTimeout: isMaps ? Math.max(5_000, Math.min(12_000, timeoutMs - 1_000)) : 5_000,
         ...(isMaps ? { bestAttempt: true } : {}),
       }),
     });
@@ -494,16 +502,18 @@ export async function verifyLegacyPages(targets: string[]) {
 // Only public store details with a platform-defined shop identifier are eligible.
 // Tabelog and Hotpepper have their own (stricter) product checks below.
 const linkedStores = [
+  { id: "hotpepper", root: /^(https:\/\/www\.hotpepper\.jp\/strJ\d{9}\/)/,
+    detail: /^(?:food|drink|lunch|course|map|seat|appearance|party|coupon_map|photo)\/$/ },
   { id: "gurunavi", root: /^(https:\/\/r\.gnavi\.co\.jp\/[a-z0-9]{12}\/)/,
-    detail: /^(?:menu\d{1,2}|equipment(?:\/[a-z_-]{1,32})?|photo|kodawari|map)\/$/ },
+    detail: /^(?:menu\d{1,2}|lunch|coupon|equipment(?:\/[a-z_-]{1,32})?|photo|kodawari\d{0,2}|map)\/$/ },
   { id: "hitosara", root: /^(https:\/\/hitosara\.com\/\d{10}\/)/,
     detail: /^(?:food|drink|course|lunch|photo|map|facility|recommend)\.html$/ },
   { id: "ikyu", root: /^(https:\/\/restaurant\.ikyu\.com\/\d{6}\/)/,
-    detail: /^(?:menu|photos?|access|plan\d{5,12})\/?$/ },
+    detail: /^(?:menu|lunch|dinner|photos?|access|plan\d{5,12})\/?$/ },
   { id: "ozmall", root: /^(https:\/\/www\.ozmall\.co\.jp\/restaurant\/\d{1,10}\/)/,
-    detail: /^(?:menu|plan|photo|seat|access|review)\/$/ },
+    detail: /^(?:menu|plan|lunch|dinner|drink|photo|seat|access|review)\/$/ },
   { id: "retty", root: /^(https:\/\/retty\.me\/area\/PRE\d{2}\/ARE\d{1,5}\/SUB\d{1,8}\/\d{10,16}\/)/,
-    detail: /^(?:menu|photos|map|reports)\/$/ },
+    detail: /^(?:menu|lunch|course|drink|photos|map|reports)\/$/ },
 ];
 type LinkedTarget = { parentUrl: string; url: string; expectedName?: string };
 const compactShopName = (s: string) => s.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
@@ -631,12 +641,15 @@ async function readLinkedPage(url: string, parent: boolean, expectedName?: strin
     const canonical = $('link[rel="canonical"]'), title = $("title").text().trim();
     if (canonical.length !== 1 || canonical.attr("href") !== url || $("base[href]").length || !title ||
       /404|見つかりません|お探しのページ|access denied|not found|captcha|just a moment|ログインが必要/i.test(title)) return null;
-    if (expectedName && !$("h1, .shop-info__ruby").toArray().some(el => compactShopName($(el).text()) === expectedName)) return null;
+    if (expectedName && !$("h1, .shop-info__ruby, .shopNameKana").toArray().some(el => compactShopName($(el).text()) === expectedName)) return null;
     const links = new Set<string>(), base = new URL(url);
     if (parent) $("a[href]").each((_, el) => {
       const href = $(el).attr("href")!;
       const link = httpsUrl(href, base);
-      if (link && link.href.startsWith(url)) links.add(link.href);
+      if (link) {
+        link.hash = "";
+        if (link.href.startsWith(url)) links.add(link.href);
+      }
     });
     $("nav,footer,header").remove();
     const text = $("body").text().replace(/\s+/g, " ").trim();
@@ -793,6 +806,13 @@ export function directPageReceipts(pages: DirectPage[]): DirectPageReceipt[] {
 }
 
 const menuName = (value: string) => value.normalize("NFKC").replace(/\s/g, "").toLowerCase();
+function matchesTabelogStoreName(actual: string, expected: string) {
+  const target = menuName(expected);
+  if (!target) return false;
+  if (menuName(actual) === target) return true;
+  const stripped = actual.replace(/\s*[（(][A-Za-z0-9\s&'.,/+:-]+[）)]\s*$/, "");
+  return stripped !== actual && menuName(stripped) === target;
+}
 const menuTabs = [
   { path: "dtlmenu/lunch/", label: "ランチ" },
   { path: "dtlmenu/drink/", label: "ドリンク" },
@@ -812,7 +832,7 @@ function menuTargets(input: { storeName: string; selectedSites: { id: string; ur
   const receipt = pages.find(p => p.kind === "tabelog-store" && p.status === "retrieved"
     && p.url === root && Number.isFinite(Date.parse(p.retrievedAt ?? "")));
   const name = receipt?.text?.match(/^店名[：:]\s*([^\n]+)/m)?.[1];
-  if (!name || menuName(name) !== menuName(input.storeName)) return [];
+  if (!name || !matchesTabelogStoreName(name, input.storeName)) return [];
   return menuTabs.flatMap(({ path, label }) => missing.includes(root + path) ? [{ url: root + path, label, name }] : []);
 }
 

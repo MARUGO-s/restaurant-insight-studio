@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { synthesisSchema, mergeSchema, MAX_SCHEMA_QUOTE_KEYS, decodeStructuredReport } from "../functions/restaurant-analysis/synthesis-schema.ts";
-import { parseIntegratedReport, validateReportQuality, finalizeSynthesis } from "../functions/restaurant-analysis/core.ts";
+import { parseIntegratedReport, validateReportQuality, finalizeSynthesis, buildSynthesisPrompt } from "../functions/restaurant-analysis/core.ts";
 import { reviewIndexHash } from "../functions/restaurant-analysis/review-codec.ts";
 import { withIntegrityReviews } from "./report_integrity_fixture.ts";
 import { qualityReport, qualityInput, evidenceUrl } from "./report_quality_fixture.ts";
@@ -188,4 +188,110 @@ Deno.test("table recovery aligns missing or trailing empty cells without data lo
     () => parseIntegratedReport(JSON.stringify({ critique: "超過テスト", report: overflowing })),
     /形式が不完全.*detailSections\[listings\]\.rows\[0\]: 列数\(2\)とセル数\(3\)/,
   );
+});
+
+Deno.test("structured_v1 safely demotes empty-source positive assertions while still rejecting unobserved non-empty URLs", async () => {
+  const claimA = "Google マップの本文は未取得のため、他媒体のページで代用しない。";
+  const claimB = "商圏内のワインバー3店舗の公開メニューを確認した。";
+  const claimC = "過去投稿の母数は限定的であり最新の全体傾向は未確認である。";
+  const agents = [
+    { id: "market", provider: "OpenAI", status: "done" as const, text: claimB, sources: [evidenceUrl], toolSources: [evidenceUrl] },
+    { id: "gourmet", provider: "Google Gemini", status: "done" as const, text: claimA, sources: [evidenceUrl], toolSources: [evidenceUrl],
+      menuInventory: [{ id: "M1", name: "季節コース", price: "8,000円", conditions: "2名〜", site: "食べログ", source: evidenceUrl }] },
+    { id: "social", provider: "xAI Grok", status: "done" as const, text: claimC, sources: [evidenceUrl], toolSources: [evidenceUrl] },
+  ];
+  const base = qualityReport() as any;
+  const structuredDoc = {
+    formatVersion: "structured_v1",
+    critique: "未取得媒体は調査課題として分離する。",
+    report: {
+      overallAssessment: base.overallAssessment,
+      keyMessage: base.keyMessage,
+      detailedReport: base.detailedReport,
+      strengths: base.strengths,
+      limitations: base.limitations,
+      webSources: [],
+      claimReviews: {
+        Q1: { decision: "supported", reason: "公開メニューを確認。", sources: ["SRC1"] },
+        Q2: { decision: "supported", reason: "作業記述として妥当だが取得URLなし。", sources: [] },
+        Q3: { decision: "unverified", reason: "母数未確認。", sources: [] },
+      },
+      literalClaimReviews: [],
+      productReviews: {
+        M1: { status: "confirmed", reason: "出典未指定のままconfirmedとしたケース", sources: [], corrected: null },
+      },
+      researchCoverage: Object.fromEntries(base.researchCoverage.map((r: any) => {
+        const { targetId, ...rest } = r;
+        return [targetId, targetId === "social" ? { ...rest, status: "verified", sources: [] } : { ...rest, sources: ["SRC1"] }];
+      })),
+      keyFindings: [
+        { ...base.keyFindings[0], scope: "store", confidence: "confirmed", sources: ["SRC1"] },
+        {
+          ...base.keyFindings[0],
+          id: "F2",
+          scope: "research",
+          title: "取得制約の分離管理",
+          issue: "指定マップの本文未取得。",
+          evidence: "サーバーの取得失敗記録。",
+          confidence: "confirmed",
+          sources: [],
+        },
+      ],
+      actionPlan: [
+        { ...base.actionPlan[0], scope: "store", findingIds: ["F1"] },
+        { ...base.actionPlan[0], scope: "research", findingIds: ["F2"] },
+      ],
+      detailSections: Object.fromEntries(base.detailSections.map((s: any) => {
+        const { id, ...rest } = s;
+        return [id, { ...rest, sources: ["SRC1"] }];
+      })),
+      additionalSections: [],
+    },
+  };
+  const rawText = JSON.stringify(structuredDoc);
+  const pin = { reviewIndexHash: await reviewIndexHash(agents, true), sourceIndex: [evidenceUrl] };
+  const draft = {
+    version: 1 as const, requiredReportVersion: 3 as const, responseStatus: "completed" as const,
+    text: rawText, toolSources: [], costId: "cost-demote", responseId: "resp_demote",
+  };
+  const result = await finalizeSynthesis(qualityInput, agents, draft, pin);
+  assert.equal(result.synthesisDraft.text, rawText);
+  assert.ok("sourceRecovery" in result);
+  assert.equal(result.sourceRecovery.status, "recovered");
+  const saved = JSON.parse(result.report_row.report);
+  const q2 = saved.claimReviews.find((r: any) => r.agentId === "gourmet");
+  assert.equal(q2.decision, "unverified");
+  assert.match(q2.reason, /根拠URLの指定がないため未確認/);
+  const f2 = saved.keyFindings.find((f: any) => f.id === "F2");
+  assert.equal(f2.confidence, "unverified");
+  const socialCov = saved.researchCoverage.find((c: any) => c.targetId === "social");
+  assert.equal(socialCov.status, "partial");
+  assert.equal(saved.productInventory[0].reviewStatus, "unverified");
+  assert.equal(saved.qualityGate.emptySourceDemotions.demotions.length, 4);
+  assert.equal(saved.qualityGate.emptySourceDemotions.additionalGenerations, 0);
+
+  // Non-empty unobserved URLs MUST still be rejected even in structured_v1.
+  const withUnobserved = structuredClone(structuredDoc);
+  (withUnobserved.report.keyFindings[1] as any).sources = ["https://unobserved.test/fake"];
+  await assert.rejects(
+    () => finalizeSynthesis(qualityInput, agents, { ...draft, text: JSON.stringify(withUnobserved) }, pin),
+    /追跡できない|照合できません/,
+  );
+
+  // Unavailable directPages and unread courseDetailUrls are masked in directPageEvidence so the model doesn't cite them.
+  const unretrievedMaps = "https://www.google.co.jp/maps/place/TestStore/data=!1s0x1:0x2?hl=ja";
+  const unreadCourse = "https://tabelog.com/tokyo/A1304/A130401/13019866/party/999999999";
+  const promptWithDirect = buildSynthesisPrompt(qualityInput, [
+    agents[0],
+    {
+      ...agents[1],
+      directPages: [
+        { kind: "official", status: "retrieved", url: evidenceUrl, retrievedAt: "2026-12-16T13:00:00Z", text: "店舗情報", courseDetailUrls: [unreadCourse] },
+        { kind: "google-maps", status: "unavailable", url: unretrievedMaps, reason: "HTTP 422" },
+      ],
+    },
+    agents[2],
+  ]);
+  assert.equal(promptWithDirect.includes(unretrievedMaps), false);
+  assert.equal(promptWithDirect.includes(unreadCourse), false);
 });

@@ -76,3 +76,44 @@ Deno.test("only direct links from a verified parent to a verified page count as 
     assert.deepEqual(await check([menu], url => url === gnavi ? page(gnavi, link) : detail(), [gnavi, menu]), []);
   });
 });
+
+Deno.test("Hotpepper store detail tabs (drink, food, lunch, map) verify from the recorded storefront", async () => {
+  const hpRoot = "https://www.hotpepper.jp/strJ000248319/";
+  const hpDrink = hpRoot + "drink/";
+  const hpFood = hpRoot + "food/";
+  const hpOther = "https://www.hotpepper.jp/strJ999999999/drink/";
+  const selected = [{ id: "hotpepper", url: hpRoot }];
+  assert.deepEqual(
+    linkedPageTargets([hpDrink, hpFood, hpOther, hpRoot + "reserve/"], [hpRoot], selected, "マルゴ"),
+    [{ parentUrl: hpRoot, url: hpDrink }, { parentUrl: hpRoot, url: hpFood }],
+  );
+  // Also supports unselected URL when unique recorded root matches .shopNameKana
+  const targetsNoUrl = linkedPageTargets([hpDrink], [hpRoot], [{ id: "hotpepper", url: "" }], "マルゴ");
+  assert.deepEqual(targetsNoUrl, [{ parentUrl: hpRoot, url: hpDrink, expectedName: "マルゴ" }]);
+  const original = globalThis.fetch;
+  globalThis.fetch = async (target) => {
+    const u = String(target);
+    const body = "グラスワイン20種以上800円〜、ボトルワイン300種以上。2014年更新・メニューは日替わりでご用意しております。".repeat(3);
+    if (u === hpRoot) {
+      return new Response(
+        `<html><head><title>MARUGO マルゴ</title><link rel="canonical" href="${hpRoot}"></head>`
+        + `<body><p class="shopNameKana">マルゴ</p><h1 class="shopName">MARUGO マルゴ</h1>`
+        + `<nav><a href="/strJ000248319/drink/#drinkTop">ドリンク</a></nav><main>${body}</main></body></html>`,
+        { headers: { "Content-Type": "text/html; charset=utf-8" } },
+      );
+    }
+    return new Response(
+      `<html><head><title>MARUGO マルゴ ドリンク</title><link rel="canonical" href="${hpDrink}"></head>`
+      + `<body><main>${body}</main></body></html>`,
+      { headers: { "Content-Type": "text/html; charset=utf-8" } },
+    );
+  };
+  try {
+    const verified = await verifyLinkedPages(targetsNoUrl);
+    assert.equal(verified.length, 1);
+    assert.equal(verified[0].url, hpDrink);
+    assert.equal(verified[0].parentUrl, hpRoot);
+  } finally {
+    globalThis.fetch = original;
+  }
+});

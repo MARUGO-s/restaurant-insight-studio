@@ -85,7 +85,7 @@ function collectUrls(data: any, provider = "OpenAI"): string[] {
     if (item?.status && item.status !== "completed") continue;
     if (item?.type === "web_search_call") {
       for (const source of array(item.action?.sources)) add(source?.url);
-      if (item.status === "completed" && ["open_page", "find_in_page"].includes(item.action?.type)) add(item.action.url);
+      if (item.status === "completed" && ["open_page", "find_in_page", "find"].includes(item.action?.type)) add(item.action.url);
     }
     if (item?.type === "message") for (const part of array(item.content)) {
       if (part?.type !== "output_text") continue;
@@ -864,6 +864,7 @@ type TableAdjustment = { section: string; row: number; kind: "padded_empty_cells
 function parseIntegratedReport(text: string): {
   critique: string;
   report: Record<string, unknown>;
+  wireFormat?: "structured_v1" | "structured_merge_v1";
   structuralRecovery?: Omit<NonNullable<ReturnType<typeof recoverReviewJson>>, "text">;
   tableRecovery?: { adjustedRows: number; adjustments: TableAdjustment[] };
 } {
@@ -894,6 +895,9 @@ function parseIntegratedReport(text: string): {
     const { text: repaired, ...audit } = recovered;
     output = JSON.parse(repaired); structuralRecovery = audit;
   }
+  const wireFormat = output?.formatVersion === "structured_v1" || output?.formatVersion === "structured_merge_v1"
+    ? output.formatVersion as "structured_v1" | "structured_merge_v1"
+    : undefined;
   try { output = decodeStructuredReport(output); } catch (e) { throw invalid(e instanceof Error ? e.message : "構造化レポートの変換失敗"); }
   const string = (value: unknown): value is string => typeof value === "string";
   const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every(string);
@@ -951,6 +955,7 @@ function parseIntegratedReport(text: string): {
   return {
     critique: output.critique,
     report,
+    ...(wireFormat ? { wireFormat } : {}),
     ...(structuralRecovery ? { structuralRecovery } : {}),
     ...(adjustments.length ? { tableRecovery: { adjustedRows: adjustments.length, adjustments } } : {}),
   };
@@ -1157,8 +1162,8 @@ function buildSynthesisPrompt(input: any, agents: Agent[], repairFeedback = "", 
     return `${note}\n【取得済み商品台帳・各行は順にid,name,price,conditions,site,source。原本は全件保持】\n${evidenceText(JSON.stringify(rows), known)}`;
   }).join("\n\n");
   const directPages = (agents.find(a => a.id === "gourmet")?.directPages ?? []).map(page => ({
-    ...page, url: known.get(page.url) ?? page.url,
-    courseDetailUrls: page.courseDetailUrls?.map(url => known.get(url) ?? url),
+    ...page, url: known.get(page.url) ?? (page.status === "retrieved" ? page.url : HIDDEN_URL),
+    courseDetailUrls: page.courseDetailUrls?.map(url => known.get(url) ?? HIDDEN_URL),
   }));
   const directEvidence = directPages.length ? directPageEvidence(directPages) + "\n掲載内容を独自に照合する根拠として使う。取得できたページと取得できなかったページはサーバー記録に従い、取得日と確認範囲をresearchCoverageと本文に反映する。claimReviewsの専門調査の引用欄には、これまで通り対応する専門調査ノートからの原文を使う。" : "";
   const focusRequirements = normalizeResearchFocus(input.researchFocus) ? "\n【重点事項への回答】detailSectionsにid=focus・見出し『重点調査への回答』という章を設け、事前指示の各観点について調べたこと・結論・根拠と反証・未確認事項・次の対応を本文と比較表で示す。通常の総合分析の章を省略せず、関連する課題と実行計画にも重点事項を反映する。調査できなかった希望は理由と追加確認先を示し、回答したように補完しない。" : "";
@@ -1337,6 +1342,55 @@ async function checkLinkedCitations(targets: ReturnType<typeof linkedPageTargets
   return pages;
 }
 
+type EmptySourceDemotion = { field: "claimReviews" | "keyFindings" | "researchCoverage" | "productReviews"; index: number; id?: string; from: string; to: string };
+function demoteEmptySourceAssertions(original: Record<string, any>): { report: Record<string, any>; demotions: EmptySourceDemotion[] } | null {
+  const report = structuredClone(original);
+  const demotions: EmptySourceDemotion[] = [];
+  const hasText = (v: unknown): v is string => typeof v === "string" && !!v.trim();
+  const isEmptyArray = (v: unknown): v is unknown[] => Array.isArray(v) && v.length === 0;
+  if (Array.isArray(report.claimReviews)) {
+    for (const [index, row] of report.claimReviews.entries()) {
+      if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+      if (["supported", "conditional"].includes(row.decision) && isEmptyArray(row.sources) && hasText(row.reason)) {
+        demotions.push({ field: "claimReviews", index, from: row.decision, to: "unverified" });
+        row.decision = "unverified";
+        row.reason = "根拠URLの指定がないため未確認として扱います。 " + row.reason;
+      }
+    }
+  }
+  if (Array.isArray(report.keyFindings)) {
+    for (const [index, finding] of report.keyFindings.entries()) {
+      if (!finding || typeof finding !== "object" || Array.isArray(finding)) continue;
+      if (finding.confidence === "confirmed" && isEmptyArray(finding.sources)) {
+        demotions.push({ field: "keyFindings", index, ...(hasText(finding.id) ? { id: finding.id } : {}), from: "confirmed", to: "unverified" });
+        finding.confidence = "unverified";
+      }
+    }
+  }
+  if (Array.isArray(report.researchCoverage)) {
+    for (const [index, row] of report.researchCoverage.entries()) {
+      if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+      if (row.status === "verified" && isEmptyArray(row.sources) && hasText(row.limitation)) {
+        demotions.push({ field: "researchCoverage", index, ...(hasText(row.targetId) ? { id: row.targetId } : {}), from: "verified", to: "partial" });
+        row.status = "partial";
+        row.limitation = "出典URLの指定がないため一部確認・要確認として扱います。 " + row.limitation;
+      }
+    }
+  }
+  if (Array.isArray(report.productReviews)) {
+    for (const [index, row] of report.productReviews.entries()) {
+      if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+      if (["confirmed", "corrected"].includes(row.status) && isEmptyArray(row.sources) && hasText(row.reason)) {
+        demotions.push({ field: "productReviews", index, ...(hasText(row.id) ? { id: row.id } : {}), from: row.status, to: "unverified" });
+        row.status = "unverified";
+        delete row.corrected;
+        row.reason = "根拠URLの指定がないため未確認として扱います。 " + row.reason;
+      }
+    }
+  }
+  return demotions.length ? { report, demotions } : null;
+}
+
 async function finalizeSynthesis(input: any, agents: Agent[], integrated: SynthesisDraft,
   savedOutput: any = {}, checkpoint?: MeterContext["checkpoint"], priorLookup?: PriorLookup) {
   if (input?.mode === "merge") return finalizeMerge(input, agents, integrated);
@@ -1372,6 +1426,10 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
     }
     catch (error) { throw new ReportQualityError(error instanceof Error ? error.message : "審査原文を照合できません。", []); }
   }
+  const emptySourceDemotion = parsed.wireFormat === "structured_v1" && integrated.requiredReportVersion === 3
+    ? demoteEmptySourceAssertions(report)
+    : null;
+  if (emptySourceDemotion) report = emptySourceDemotion.report;
   // Group only independently pinned occurrences. Keep all following receipt
   // indices aligned with the final, displayed list.
   const grouped = quoteRefs.size ? consolidateUnverified(report, quoteRefs) : null;
@@ -1538,6 +1596,9 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
     originalSha256: originalHash, contentPreserved: true, additionalGenerations: 0 };
   if (parsed.tableRecovery) qualityGate.tableRecovery = { version: 1, ...parsed.tableRecovery,
     originalSha256: originalHash, contentPreserved: true, additionalGenerations: 0 };
+  if (emptySourceDemotion) qualityGate.emptySourceDemotions = { version: 1,
+    originalSha256: originalHash, contentPreserved: true, additionalGenerations: 0,
+    demotions: emptySourceDemotion.demotions };
   if (saved?.savedResearch) qualityGate.savedResearch = { mode: "saved", references: saved.savedResearch, freshXSearch: false };
   if (references.length) qualityGate.referenceChecks = { version: 1, additionalGenerations: 0,
     pages: references.filter(p => observedSources.includes(p.url)).map(p => p.kind === "prior_review" ? p :
@@ -1566,7 +1627,7 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   if (courseDetailVerification.length) qualityGate.courseDetailVerification = {
     pages: courseDetailVerification.map(({ text: _text, ...receipt }) => receipt), additionalGenerations: 0,
   };
-  const sourceRecovery = { version: 1, status: menus.length || supplementary || official || corrections || references.length || publicPages.length || courseDetailVerification.length || hpPages.length || planAliases.length ? "recovered" : "unchanged", originalSha256: originalHash,
+  const sourceRecovery = { version: 1, status: menus.length || supplementary || emptySourceDemotion || official || corrections || references.length || publicPages.length || courseDetailVerification.length || hpPages.length || planAliases.length ? "recovered" : "unchanged", originalSha256: originalHash,
     costId: integrated.costId, additionalGenerations: 0, corrections: corrections?.corrections ?? [], checkedAt: qualityGate.checkedAt };
   if (corrections) qualityGate.sourceRecovery = { version: 1, correctedLinks: corrections.corrections.length, contentPreserved: true, additionalGenerations: 0 };
   const productInventory = reviewedInventory?.productInventory ?? agents.flatMap(agent => agent.menuInventory ?? []);
