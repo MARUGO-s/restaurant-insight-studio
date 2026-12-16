@@ -26,9 +26,11 @@ export function consolidateUnverified(report: Record<string, unknown>, quoteRefs
   for (const indices of byQuote.values()) {
     if (indices.length < 2) continue;
     const occurrences = indices.map(index => ({ index, ref: quoteRefs.get(index) ?? "" }));
+    const targetDecision = rows[indices[0]]?.decision;
+    if (!["unverified", "rejected"].includes(targetDecision)) continue;
     if (occurrences.some(({ index, ref }) => {
       const row = rows[index];
-      return !/^Q[1-9]\d*$/.test(ref) || row.decision !== "unverified" || !nonempty(row.reason)
+      return !/^Q[1-9]\d*$/.test(ref) || row.decision !== targetDecision || !nonempty(row.reason)
         || !Array.isArray(row.sources) || row.sources.length !== 0;
     }) || new Set(occurrences.map(o => o.ref)).size !== occurrences.length) continue;
     combined.set(indices[0], occurrences);

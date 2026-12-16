@@ -64,3 +64,22 @@ Deno.test("overlapping text from different agents stays separate and later Q ref
   assert.deepEqual([...refs], [[0, "Q1"], [1, "Q6"], [2, "Q2"]]);
   validateReportIntegrity(working, notes, traced, undefined, refs);
 });
+
+Deno.test("consolidate distinct pinned rejected occurrences with empty sources while keeping all reasons", async () => {
+  const working = {
+    claimReviews: [
+      row("Q1", "一次資料と矛盾。", [], "rejected"),
+      row("Q3", "再掲箇所も同じく根拠なし。", [], "rejected"),
+      row("Q2", "未確認のまま留保。", [], "unverified"),
+    ],
+    productReviews: [],
+  };
+  const refs = await expandReviews(working, agents, pinned);
+  const { groups, remap } = consolidateUnverified(working, refs);
+  assert.equal(groups.length, 1);
+  assert.deepEqual([...remap.values()], [0, 0, 1]);
+  assert.equal(working.claimReviews.length, 2);
+  assert.equal((working.claimReviews[0] as any).decision, "rejected");
+  assert.equal((working.claimReviews[0] as any).reason, "【Q1】一次資料と矛盾。\n【Q3】再掲箇所も同じく根拠なし。");
+  validateReportIntegrity(working, agents, traced, undefined, refs);
+});

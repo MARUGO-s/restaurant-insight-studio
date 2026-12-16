@@ -141,3 +141,52 @@ for (const key of ["market", "gourmet"] as const) {
     });
   });
 }
+
+Deno.test("gourmet: fenced MENU_INVENTORY parses cleanly and malformed MENU_INVENTORY preserves acquired note for retry", async () => {
+  const previous = globalThis.fetch, original = Deno.env.get("GEMINI_API_KEY");
+  Deno.env.set("GEMINI_API_KEY", "offline-fixture");
+  let calls = 0;
+  const prompts: string[] = [];
+  globalThis.fetch = async (_target, init) => {
+    calls++;
+    const payload = JSON.parse(String(init?.body));
+    prompts.push(payload.contents[0].parts[0].text);
+    if (calls === 1) {
+      // Malformed inventory on attempt 1, but valuable research prose was acquired.
+      return Response.json({
+        candidates: [{
+          finishReason: "STOP",
+          content: { parts: [{ text: "貴重な初回グルメ調査ノート（コース条件を確認）\n<MENU_INVENTORY>[broken</MENU_INVENTORY>" }] },
+          groundingMetadata: { groundingChunks: [{ web: { uri: evidenceUrl } }] },
+        }],
+      });
+    }
+    const inventory = [["季節のコース", "6,000円", "2名から", "食べログ", evidenceUrl]];
+    return Response.json({
+      candidates: [{
+        finishReason: "STOP",
+        content: { parts: [{ text: "補完完了した調査ノート\n<MENU_INVENTORY>\n```json\n" + JSON.stringify(inventory) + "\n```\n</MENU_INVENTORY>" }] },
+        groundingMetadata: { groundingChunks: [{ web: { uri: evidenceUrl } }] },
+      }],
+    });
+  };
+  try {
+    const db = worker("gourmet");
+    db.state.failFinish = false;
+    await db.execute(1);
+    assert.equal(db.finish().p_retryable, true);
+    assert.match(db.finish().p_error, /MENU_INVENTORY/);
+    assert.ok(db.saved.text.includes("貴重な初回グルメ調査ノート"));
+    assert.deepEqual(db.saved.toolSources, [evidenceUrl]);
+
+    await db.execute(2);
+    assert.ok(prompts[1].includes("貴重な初回グルメ調査ノート"));
+    assert.equal(db.finish().p_error, null);
+    assert.equal(db.finish().p_output.status, "done");
+    assert.equal(db.finish().p_output.menuInventory.length, 1);
+    assert.equal(db.finish().p_output.menuInventory[0].name, "季節のコース");
+  } finally {
+    globalThis.fetch = previous;
+    if (original === undefined) Deno.env.delete("GEMINI_API_KEY"); else Deno.env.set("GEMINI_API_KEY", original);
+  }
+});

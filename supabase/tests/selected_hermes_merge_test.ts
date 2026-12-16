@@ -604,4 +604,43 @@ Deno.test("merging removes JSON layout only and preserves spaces and line breaks
   const dossier = posts[0].input.split("【元レポート1】\n")[1].split("\n\n【元レポート2】")[0];
   assert.deepEqual(JSON.parse(dossier).report, original);
   assert.ok(dossier.length < JSON.stringify(JSON.parse(dossier), null, 2).length);
+  assert.equal(posts[0].text.format.type, "json_schema");
+  assert.equal(posts[0].text.format.name, "restaurant_merge_v1");
+  assert.equal(posts[0].text.format.strict, true);
+});
+
+Deno.test("needs_review merge draft rechecks locally against report_merge ledger without network calls", async () => {
+  const second = { ...app, id: "10000000-0000-4000-8000-000000000008" };
+  const report = JSON.parse(JSON.stringify(qualityReport()).replaceAll("https://example.test/listing", app.report_sources[0]));
+  const text = JSON.stringify({ critique: "保存原稿の再確認", report });
+  const prior = {
+    id: "cost_merge_1", user_id: owner, run_id: "fixture-run", job_id: "fixture-job", operation: "report_merge",
+    attempt_number: 1, provider: "OpenAI", model: "gpt-6.3-astra", request_status: "succeeded",
+    "request_metadata->>response_status": "completed",
+    request_metadata: { synthesis_background: true, provider_response_id: "resp_merge_1", response_status: "completed" },
+  };
+  const { db, calls } = database([app, second], [], [prior]);
+  const orig = globalThis.fetch;
+  globalThis.fetch = () => { throw new Error("Network forbidden on saved merge recheck"); };
+  try {
+    await executeJob(db, {
+      id: "fixture-job", job_key: "merge_reports", attempts: 2, lease_token: "fixture-lease",
+      output: {
+        sourceRecovery: { version: 1, status: "needs_review", reason: "draft_parse_failed" },
+        synthesisDraft: { version: 1, responseStatus: "completed", costId: prior.id, responseId: "resp_merge_1", text, toolSources: [] },
+      },
+    }, {
+      id: "fixture-run", user_id: owner,
+      input: {
+        mode: "merge", storeName: app.store_name, storeUrl: app.store_url,
+        selectedSites: [{ id: "official", name: "公式サイト", url: app.store_url }],
+        reportIds: [appId, second.id],
+      },
+    });
+    const finish = calls.find((x) => x.name === "restaurant_insight_finish_job")?.args;
+    assert.equal(finish?.p_error, null);
+    assert.equal(calls.some((c) => c.insert), false);
+  } finally {
+    globalThis.fetch = orig;
+  }
 });

@@ -10,7 +10,7 @@ import { expandReviews, reviewIndex, reviewIndexHash } from "./review-codec.ts";
 import { consolidateUnverified } from "./repeated-unverified.ts";
 import { recoverClaimQuotations } from "./claim-quotation-recovery.ts";
 import { recoverReviewJson } from "./review-json-recovery.ts";
-import { synthesisSchema, decodeStructuredReport, STRUCTURED_REPORT_INSTRUCTIONS } from "./synthesis-schema.ts";
+import { synthesisSchema, mergeSchema, decodeStructuredReport, STRUCTURED_REPORT_INSTRUCTIONS, STRUCTURED_MERGE_INSTRUCTIONS } from "./synthesis-schema.ts";
 import { type DirectPage, directPageEvidence, pageEvidenceJson, directPageReceipts, loadDirectPages, checkTabelogMenus, tabelogCourseReceiptPath, tabelogTargets, verifyTabelogCourseSources, type CoursePage, MAX_HOTPEPPER_COURSES, hotpepperTargets, readHotpepperListing, verifyHotpepperCourses, legacyPageTargets, verifyLegacyPages, linkedPageTargets, verifyLinkedPages } from "./direct-pages.ts";
 import { googleMapsPlacePath } from "./google-maps-profile.ts";
 import { issueQuestionShare } from "./question-share-issuance.mjs";
@@ -586,7 +586,8 @@ function parseMenuInventory(text: string, retrievedUrls: string[] = []): { text:
   const match = text.match(/<MENU_INVENTORY>\s*([\s\S]*?)\s*<\/MENU_INVENTORY>/);
   const invalid = () => new Error("グルメ媒体の取得済み商品一覧を保存できませんでした。MENU_INVENTORYのJSON配列を完全な形で出力してください。");
   if (!match) throw invalid();
-  let entries: any; try { entries = JSON.parse(match[1]); } catch { throw invalid(); }
+  const inner = match[1].trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  let entries: any; try { entries = JSON.parse(inner); } catch { throw invalid(); }
   if (!Array.isArray(entries)) throw invalid();
   const menuInventory = entries.map((row: unknown, i: number): MenuItem => {
     // Only the compact form can use this exact request's retrieved-page IDs.
@@ -620,8 +621,16 @@ async function geminiResearch(prompt: string, meter: MeterContext, directPages: 
       contents: [{ parts: [{ text: prompt + evidence }] }], tools: [{ google_search: {} }], generationConfig: { temperature: 0.2, maxOutputTokens: 32768, thinkingConfig: { thinkingLevel: "medium" } },
     }, true, { ...meter, operation: "gourmet_research" }, 300_000, true);
     const sources = sourceUrls("", [...retrieved, ...result.toolSources]);
-    return { id: "gourmet", provider: "Google Gemini", status: result.partial ? "partial" : "done", ...result, sources, directPages,
-      ...(result.partial ? {} : parseMenuInventory(result.text, retrieved)) };
+    if (result.partial) {
+      return { id: "gourmet", provider: "Google Gemini", status: "partial", ...result, sources, directPages };
+    }
+    try {
+      return { id: "gourmet", provider: "Google Gemini", status: "done", ...result, sources, directPages, ...parseMenuInventory(result.text, retrieved) };
+    } catch (parseError) {
+      // Preserve the acquired research text and toolSources so the next attempt can fix MENU_INVENTORY instead of starting blank.
+      return { id: "gourmet", provider: "Google Gemini", status: "error", text: result.text, toolSources: result.toolSources, sources, directPages,
+        error: safeProviderMessage(parseError instanceof Error ? parseError.message : parseError, env("GEMINI_API_KEY"), 1500) };
+    }
   } catch (error) {
     return { id: "gourmet", provider: "Google Gemini", status: "error", text: "", sources: retrieved, directPages,
       error: safeProviderMessage(error instanceof Error ? error.message : error, env("GEMINI_API_KEY"), 1500) };
@@ -851,40 +860,100 @@ function contextFor(name: string, url: string, group: string | null, sites: Site
   const targets = sites.map((site) => `- ${site.name}: ${site.url || "店名から検索。他サイトの情報で代用しない"}`).join("\n");
   return `店舗名: ${name}\n基準となる公式サイト/店舗URL: ${url}\n店舗グループ: ${group || "未指定"}\n調査するグルメサイト（以下の一覧だけを個別調査）:\n${targets}\n調査日: ${new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", dateStyle: "long" }).format(new Date())}${focusContext(researchFocus)}${referencePrompt ?? ""}`;
 }
-function parseIntegratedReport(text: string): { critique: string; report: Record<string, unknown>; structuralRecovery?: Omit<NonNullable<ReturnType<typeof recoverReviewJson>>, "text"> } {
-  const invalid = () => new Error("統合レポートの形式が不完全だったため保存できませんでした。途中のJSONを完成レポートとして表示していません。今回のAPI利用量は料金画面で確認できます。");
+type TableAdjustment = { section: string; row: number; kind: "padded_empty_cells" | "trimmed_trailing_empty_cells" | "removed_empty_row"; fromCols: number; toCols: number };
+function parseIntegratedReport(text: string): {
+  critique: string;
+  report: Record<string, unknown>;
+  structuralRecovery?: Omit<NonNullable<ReturnType<typeof recoverReviewJson>>, "text">;
+  tableRecovery?: { adjustedRows: number; adjustments: TableAdjustment[] };
+} {
+  const invalid = (reason?: string) => new Error(
+    "統合レポートの形式が不完全だったため保存できませんでした。途中のJSONを完成レポートとして表示していません。今回のAPI利用量は料金画面で確認できます。"
+      + (reason ? `（${clean(reason, 240)}）` : ""),
+  );
   let output: any;
   let structuralRecovery: Omit<NonNullable<ReturnType<typeof recoverReviewJson>>, "text"> | undefined;
+  const object = (value: unknown): value is Record<string, any> => !!value && typeof value === "object" && !Array.isArray(value);
   const raw = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-  try { output = JSON.parse(raw); }
+  try {
+    output = JSON.parse(raw);
+    // Also unwrap balanced redundant brackets like [["Q1",...],[["Q2",...]]] that parse as valid JSON arrays of length 1-3.
+    const hasBalancedWrapper = [output?.report?.claimReviews, output?.report?.productReviews].some(rows =>
+      Array.isArray(rows) && rows.some((row: unknown) => Array.isArray(row) && row.length < 4 && Array.isArray(row[0])));
+    if (hasBalancedWrapper) {
+      const recovered = recoverReviewJson(raw);
+      if (recovered) {
+        const { text: repaired, ...audit } = recovered;
+        output = JSON.parse(repaired); structuralRecovery = audit;
+      }
+    }
+  }
   catch {
     const recovered = recoverReviewJson(raw);
-    if (!recovered) throw invalid();
+    if (!recovered) throw invalid("JSON構文エラー");
     const { text: repaired, ...audit } = recovered;
     output = JSON.parse(repaired); structuralRecovery = audit;
   }
-  const object = (value: unknown): value is Record<string, any> => !!value && typeof value === "object" && !Array.isArray(value);
-  try { output = decodeStructuredReport(output); } catch { throw invalid(); }
+  try { output = decodeStructuredReport(output); } catch (e) { throw invalid(e instanceof Error ? e.message : "構造化レポートの変換失敗"); }
   const string = (value: unknown): value is string => typeof value === "string";
   const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every(string);
   const report = output?.report;
-  if (!object(output) || !string(output.critique) || !output.critique.trim() || !object(report)) throw invalid();
-  if (![report.overallAssessment, report.keyMessage, report.detailedReport].every(string) || !report.overallAssessment.trim() || !report.keyMessage.trim()) throw invalid();
-  if (![report.strengths, report.limitations].every(strings)) throw invalid();
+  if (!object(output) || !string(output.critique) || !output.critique.trim() || !object(report)) throw invalid("critiqueまたはreportオブジェクトが不足しています");
+  if (![report.overallAssessment, report.keyMessage, report.detailedReport].every(string) || !report.overallAssessment.trim() || !report.keyMessage.trim()) throw invalid("総合評価・要点・詳細導入のいずれかが不足しています");
+  if (![report.strengths, report.limitations].every(strings)) throw invalid("strengthsまたはlimitationsが文字列配列ではありません");
   if (!Array.isArray(report.keyFindings) || !report.keyFindings.every((finding: any) => object(finding)
     && [finding.title, finding.issue, finding.evidence, finding.action].every(string)
-    && ["high", "medium", "low"].includes(finding.severity) && strings(finding.sources))) throw invalid();
+    && ["high", "medium", "low"].includes(finding.severity) && strings(finding.sources))) throw invalid("keyFindingsの必須項目またはseverity/sourcesが不正です");
   if (!Array.isArray(report.actionPlan) || !report.actionPlan.every((action: any) => object(action)
-    && [action.priority, action.action, action.reason, action.effort, action.timing].every(string))) throw invalid();
-  if (!Array.isArray(report.detailSections) || !report.detailSections.length || !report.detailSections.every((section: any) => {
-    if (!object(section) || !string(section.title) || !section.title.trim() || !string(section.body) || !section.body.trim()) return false;
-    if (section.sources !== undefined && !strings(section.sources)) return false;
-    if (section.columns !== undefined && !strings(section.columns)) return false;
-    if (section.rows !== undefined && (!Array.isArray(section.rows) || !section.rows.every((row: unknown) => strings(row)
-      && strings(section.columns) && row.length === section.columns.length))) return false;
-    return true;
-  })) throw invalid();
-  return { critique: output.critique, report, ...(structuralRecovery ? { structuralRecovery } : {}) };
+    && [action.priority, action.action, action.reason, action.effort, action.timing].every(string))) throw invalid("actionPlanの必須項目が不正です");
+  if (!Array.isArray(report.detailSections) || !report.detailSections.length) throw invalid("detailSectionsが空です");
+  const adjustments: TableAdjustment[] = [];
+  for (const [sectionIndex, section] of report.detailSections.entries()) {
+    const sectionKey = object(section) && string(section.id) && section.id.trim() ? section.id.trim() : String(sectionIndex);
+    if (!object(section) || !string(section.title) || !section.title.trim() || !string(section.body) || !section.body.trim()) {
+      throw invalid(`detailSections[${sectionKey}]: titleまたはbodyが空です`);
+    }
+    if (section.sources !== undefined && !strings(section.sources)) throw invalid(`detailSections[${sectionKey}].sourcesが文字列配列ではありません`);
+    if (section.columns !== undefined && !strings(section.columns)) throw invalid(`detailSections[${sectionKey}].columnsが文字列配列ではありません`);
+    if (section.rows !== undefined) {
+      if (!Array.isArray(section.rows)) throw invalid(`detailSections[${sectionKey}].rowsが配列ではありません`);
+      const colCount = Array.isArray(section.columns) ? section.columns.length : 0;
+      if (colCount === 0) {
+        if (section.rows.some((row: unknown) => !strings(row) || row.some(cell => cell.trim()))) {
+          throw invalid(`detailSections[${sectionKey}]: columnsが空のまま非空のrowsが指定されています`);
+        }
+        if (section.rows.length > 0) {
+          adjustments.push({ section: sectionKey, row: 0, kind: "removed_empty_row", fromCols: section.rows.length, toCols: 0 });
+          section.rows = [];
+        }
+        continue;
+      }
+      const normalizedRows: string[][] = [];
+      for (const [rowIndex, row] of section.rows.entries()) {
+        if (!strings(row)) throw invalid(`detailSections[${sectionKey}].rows[${rowIndex}]が文字列配列ではありません`);
+        if (row.length === colCount) {
+          normalizedRows.push(row);
+        } else if (row.length === 0) {
+          adjustments.push({ section: sectionKey, row: rowIndex, kind: "removed_empty_row", fromCols: 0, toCols: 0 });
+        } else if (row.length < colCount) {
+          adjustments.push({ section: sectionKey, row: rowIndex, kind: "padded_empty_cells", fromCols: row.length, toCols: colCount });
+          normalizedRows.push([...row, ...Array(colCount - row.length).fill("")]);
+        } else if (row.slice(colCount).every(cell => !cell.trim())) {
+          adjustments.push({ section: sectionKey, row: rowIndex, kind: "trimmed_trailing_empty_cells", fromCols: row.length, toCols: colCount });
+          normalizedRows.push(row.slice(0, colCount));
+        } else {
+          throw invalid(`detailSections[${sectionKey}].rows[${rowIndex}]: 列数(${colCount})とセル数(${row.length})が一致しません`);
+        }
+      }
+      section.rows = normalizedRows;
+    }
+  }
+  return {
+    critique: output.critique,
+    report,
+    ...(structuralRecovery ? { structuralRecovery } : {}),
+    ...(adjustments.length ? { tableRecovery: { adjustedRows: adjustments.length, adjustments } } : {}),
+  };
 }
 const REQUIRED_REPORT_SECTIONS = ["scope", "positioning", "listings", "menu", "conversion", "voices", "competition", "uncertainties", "execution", "measurement"];
 class ReportQualityError extends Error {
@@ -1159,7 +1228,7 @@ async function savedSynthesis(meter: MeterContext, saved: any): Promise<Synthesi
   // a checkpoint, parse, source check or finish-RPC failed later.
   let query = meter.costDb.from("restaurant_insight_cost_events")
     .select("id,provider,model,request_status,request_metadata").eq("user_id", meter.userId).eq("run_id", meter.runId)
-    .eq("job_id", meter.jobId).eq("operation", "fact_check_synthesis");
+    .eq("job_id", meter.jobId).eq("operation", meter.operation || "fact_check_synthesis");
   // An authorized generation has an atomic one-attempt index. Read its entire
   // history, including unknown/failed attempts; older generations remain billed.
   query = regenerationId ? query.eq("request_metadata->>regeneration_id", regenerationId)
@@ -1467,6 +1536,8 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   if (model) qualityGate.model = model;
   if (parsed.structuralRecovery) qualityGate.structuralRecovery = { version: 1, ...parsed.structuralRecovery,
     originalSha256: originalHash, contentPreserved: true, additionalGenerations: 0 };
+  if (parsed.tableRecovery) qualityGate.tableRecovery = { version: 1, ...parsed.tableRecovery,
+    originalSha256: originalHash, contentPreserved: true, additionalGenerations: 0 };
   if (saved?.savedResearch) qualityGate.savedResearch = { mode: "saved", references: saved.savedResearch, freshXSearch: false };
   if (references.length) qualityGate.referenceChecks = { version: 1, additionalGenerations: 0,
     pages: references.filter(p => observedSources.includes(p.url)).map(p => p.kind === "prior_review" ? p :
@@ -1541,7 +1612,7 @@ const SYNTHESIS_OUTPUT_TOKENS = 64_000;
 const OPENAI_RESPONSE_ID = /^resp_[a-zA-Z0-9_-]{1,180}$/;
 
 type SynthesisContinuation = {
-  wireFormat?: "structured_v1";
+  wireFormat?: "structured_v1" | "structured_merge_v1";
   reviewIndexHash?: string;
   version: 1; text: string; toolSources: string[]; costId: string; responseId: string; count: number;
 };
@@ -1557,12 +1628,15 @@ function synthesisContinuation(output: any): SynthesisContinuation | null {
 
 function synthesisPayload(input: any, agents: Agent[], repairFeedback: string, continuation: SynthesisContinuation | null = null,
   pages: CoursePage[] = [], extendedQuotes = true) {
-  const structured = !continuation && input.mode !== "merge";
-  const structuredWire = structured || continuation?.wireFormat === "structured_v1" || !!continuation && /"formatVersion"\s*:\s*"structured_v1"/.test(continuation.text);
+  const isMerge = input.mode === "merge";
+  const structured = !continuation && !isMerge;
+  const structuredMerge = !continuation && isMerge;
+  const structuredWire = structured || continuation?.wireFormat === "structured_v1" || (!!continuation && /"formatVersion"\s*:\s*"structured_v1"/.test(continuation.text));
+  const structuredMergeWire = structuredMerge || continuation?.wireFormat === "structured_merge_v1" || (!!continuation && /"formatVersion"\s*:\s*"structured_merge_v1"/.test(continuation.text));
   const initialPrompt = buildSynthesisPrompt(input, agents, continuation ? "" : repairFeedback, pages, extendedQuotes)
-    + (structuredWire ? STRUCTURED_REPORT_INSTRUCTIONS : "");
+    + (structuredWire ? STRUCTURED_REPORT_INSTRUCTIONS : structuredMergeWire ? STRUCTURED_MERGE_INSTRUCTIONS : "");
   // An in-flight pre-codec fragment may stop in the middle of an object.
-  const legacy = continuation && input.mode !== "merge" && !continuation.reviewIndexHash
+  const legacy = continuation && !isMerge && !continuation.reviewIndexHash
     ? "この保存済み原稿の審査欄は旧形式を維持する。先の配列行の指定は使わず、claimReviewsは各行を{agentId,claim,decision,reason,sources}（claimは番号なしの原文）、productReviewsは各行を{id,status,reason,sources}のJSONオブジェクトとし、訂正時のみcorrectedに全5項目を入れる。"
     : "";
   const messages = continuation ? [
@@ -1574,13 +1648,13 @@ function synthesisPayload(input: any, agents: Agent[], repairFeedback: string, c
   ] : initialPrompt;
   // Preserve the cache policy of continuations which may still be able to
   // reuse an existing prefix, including answers started before this release.
-  return { model: synthesisModelFor(input), ...(!continuation ? SINGLE_USE_INPUT : {}), reasoning: { effort: continuation && input.mode === "merge" ? "low" : "medium" }, input: messages,
+  return { model: synthesisModelFor(input), ...(!continuation ? SINGLE_USE_INPUT : {}), reasoning: { effort: continuation && isMerge ? "low" : "medium" }, input: messages,
     // A continuation is a suffix, not a standalone JSON object. Preserve that
     // contract for already capped drafts; constrain only initial generations.
     ...(!continuation ? { text: { format: structured ? synthesisSchema([
       ...reviewIndex(agents, extendedQuotes).quotes.keys(),
       ...linkLineIndex(agents, reviewIndex(agents, extendedQuotes).notes, new Map(sourceIndex(agents, pages).map((url, i) => [url, "SRC" + (i + 1)]))).lines.keys(),
-    ], agents.flatMap(a => (a.menuInventory ?? []).map(p => p.id)), ["official", "market", "social", ...input.selectedSites.map((s: SiteTarget) => s.id)], !!normalizeResearchFocus(input.researchFocus)) : { type: "json_object" } } } : {}),
+    ], agents.flatMap(a => (a.menuInventory ?? []).map(p => p.id)), ["official", "market", "social", ...input.selectedSites.map((s: SiteTarget) => s.id)], !!normalizeResearchFocus(input.researchFocus)) : mergeSchema() } } : {}),
     tools: [{ type: "web_search" }], include: [SYNTHESIS_SOURCES], max_output_tokens: SYNTHESIS_OUTPUT_TOKENS };
 }
 
@@ -1588,7 +1662,7 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
   const requestedModel = synthesisModelFor(input);
   // A saved-answer review is local, including when the ledger is unavailable
   // or mismatched. Never fall back to polling, continuation or a fresh POST.
-  if (input.mode !== "merge" && savedOutput.sourceRecovery?.status === "needs_review") {
+  if (savedOutput.sourceRecovery?.status === "needs_review") {
     try {
       const draft = await savedSynthesis(meter, savedOutput);
       if (draft) return draft;
@@ -1753,7 +1827,11 @@ async function backgroundSynthesis(input: any, agents: Agent[], meter: MeterCont
     const checkpoint = { backgroundSynthesisPending: false, requiredReportVersion: 3,
       ...(stop ? { stoppedContinuationId: data.id } : {}),
       synthesisContinuation: { version: 1, text, toolSources, costId, responseId: data.id, count,
-        ...((savedOutput.synthesisWireFormat === "structured_v1" || previous?.wireFormat === "structured_v1") ? { wireFormat: "structured_v1" as const } : {}),
+        ...((savedOutput.synthesisWireFormat === "structured_v1" || previous?.wireFormat === "structured_v1")
+          ? { wireFormat: "structured_v1" as const }
+          : (savedOutput.synthesisWireFormat === "structured_merge_v1" || previous?.wireFormat === "structured_merge_v1" || /"formatVersion"\s*:\s*"structured_merge_v1"/.test(text))
+            ? { wireFormat: "structured_merge_v1" as const }
+            : {}),
         ...(savedOutput.reviewIndexHash ? { reviewIndexHash: savedOutput.reviewIndexHash } : {}) } };
     await meter.checkpoint?.(checkpoint);
     if (stop) {
@@ -1961,7 +2039,10 @@ function finalizeMerge(input: any, agents: Agent[], integrated: SynthesisDraft) 
     productInventory: assets.productInventory?.length ? assets.productInventory : undefined,
     originalProductInventory: assets.originalProductInventory?.length ? assets.originalProductInventory : undefined,
     detailSections: normalizeMergedSections(parsed.report),
-    qualityGate: { version: 2, kind: "merge", model, checkedAt: new Date().toISOString() },
+    qualityGate: {
+      version: 2, kind: "merge", model, checkedAt: new Date().toISOString(),
+      ...(parsed.tableRecovery ? { tableRecovery: { version: 1, ...parsed.tableRecovery, contentPreserved: true, additionalGenerations: 0 } } : {}),
+    },
     merge: { model, sourceReportIds: allSourceIds, ...(input.hermesReportIds?.length ? { reportIds: input.reportIds, hermesReportIds: input.hermesReportIds, hermesSources: input.hermesSources } : {}), mergedAt: new Date().toISOString() },
     ...(Array.isArray(input.referenceFilesUsed) && input.referenceFilesUsed.length ? { referenceFiles: input.referenceFilesUsed } : {}),
   };

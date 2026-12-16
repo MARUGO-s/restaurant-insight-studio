@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { synthesisSchema, decodeStructuredReport } from "../functions/restaurant-analysis/synthesis-schema.ts";
+import { synthesisSchema, mergeSchema, MAX_SCHEMA_QUOTE_KEYS, decodeStructuredReport } from "../functions/restaurant-analysis/synthesis-schema.ts";
 import { parseIntegratedReport, validateReportQuality, finalizeSynthesis } from "../functions/restaurant-analysis/core.ts";
 import { reviewIndexHash } from "../functions/restaurant-analysis/review-codec.ts";
 import { withIntegrityReviews } from "./report_integrity_fixture.ts";
@@ -81,5 +81,111 @@ Deno.test("pinned masked line receipts identify repeated prose without publishin
       const bad = structuredClone(report); mutate(bad);
       await assert.rejects(() => finalizeSynthesis(qualityInput, agents, { ...draft, text: JSON.stringify({ critique: "留保", report: bad }) }, savedPin));
     }
-  } finally { globalThis.fetch = oldFetch; }
+    } finally { globalThis.fetch = oldFetch; }
+});
+
+Deno.test("schema caps oversized quote key maps, constrains productReview by status, and validates mergeSchema", () => {
+  const walk = (s: any) => {
+    if (!s || typeof s !== "object") return;
+    if (s.type === "object") {
+      assert.equal(s.additionalProperties, false);
+      assert.deepEqual(s.required, Object.keys(s.properties));
+    }
+    for (const v of Object.values(s)) if (v && typeof v === "object") Array.isArray(v) ? v.forEach(walk) : walk(v);
+  };
+  const hugeQuotes = Array.from({ length: MAX_SCHEMA_QUOTE_KEYS + 120 }, (_, i) => `Q${i + 1}`);
+  const large = synthesisSchema(hugeQuotes, ["M1"], ["official", "market", "social"], false).schema as any;
+  assert.equal(large.properties.report.properties.claimReviews.required.length, MAX_SCHEMA_QUOTE_KEYS);
+  assert.equal(large.$defs.productPatch.anyOf.length, 5);
+  assert.equal(large.$defs.productReview.anyOf.length, 2);
+  walk(large);
+
+  const mSchema = mergeSchema().schema as any;
+  assert.equal(mSchema.properties.report.properties.detailSections.required.length, 11);
+  assert.ok(mSchema.properties.report.properties.detailSections.required.includes("reconciliation"));
+  walk(mSchema);
+
+  // Non-corrected status tolerates all-null patch objects from older drafts, rejects non-null patch values, and rejects empty corrected patches.
+  const tolerant = wire();
+  tolerant.report.productReviews.M1 = {
+    status: "confirmed", reason: "原本と一致", sources: ["SRC1"],
+    corrected: { name: null, price: null, conditions: null, site: null, source: null },
+  };
+  assert.deepEqual((parseIntegratedReport(JSON.stringify(tolerant)).report as any).productReviews, [["M1", "confirmed", "原本と一致", ["SRC1"]]]);
+
+  const conflicting = wire();
+  conflicting.report.productReviews.M1 = {
+    status: "confirmed", reason: "矛盾", sources: ["SRC1"],
+    corrected: { name: "別名", price: null, conditions: null, site: null, source: null },
+  };
+  assert.throws(() => parseIntegratedReport(JSON.stringify(conflicting)), /形式が不完全.*productReviews\[M1\]/);
+
+  const emptyCorrection = wire();
+  emptyCorrection.report.productReviews.M1.corrected = { name: null, price: null, conditions: null, site: null, source: null };
+  assert.throws(() => parseIntegratedReport(JSON.stringify(emptyCorrection)), /形式が不完全.*少なくとも1項目/);
+
+  // Structured merge wire decodes cleanly in canonical chapter order.
+  const base = qualityReport();
+  const mergeWire = {
+    formatVersion: "structured_merge_v1",
+    critique: "複数レポートの突合結果",
+    report: {
+      overallAssessment: base.overallAssessment,
+      keyMessage: base.keyMessage,
+      detailedReport: base.detailedReport,
+      strengths: base.strengths,
+      limitations: base.limitations,
+      researchCoverage: base.researchCoverage,
+      keyFindings: base.keyFindings,
+      actionPlan: base.actionPlan,
+      detailSections: {
+        ...Object.fromEntries(base.detailSections.map(({ id, ...rest }: any) => [id, rest])),
+        reconciliation: { title: "元レポートの突き合わせ", body: "差異を整理", columns: [], rows: [], sources: [] },
+      },
+      additionalSections: [],
+      conflicts: [{ topic: "営業時間", accounts: [{ reportId: "r1", sourceLabel: "アプリ分析", claim: "22時閉店" }], resolution: "公式を採用" }],
+      provenance: [{ reportId: "r1", sourceLabel: "アプリ分析", createdAt: "2026-12-10", usedFor: "基礎情報" }],
+    },
+  };
+  const parsedMerge = parseIntegratedReport(JSON.stringify(mergeWire));
+  assert.equal((parsedMerge.report.detailSections as any[]).length, 11);
+  assert.equal((parsedMerge.report.detailSections as any[]).at(-1).id, "reconciliation");
+});
+
+Deno.test("table recovery aligns missing or trailing empty cells without data loss and rejects overflowing non-empty cells with diagnostics", async () => {
+  const agents = ["market", "gourmet", "social"].map(id => ({
+    id, provider: id, status: "done" as const, text: "個別の利用条件は未確認です。", sources: [evidenceUrl], toolSources: [evidenceUrl],
+  }));
+  const report: any = withIntegrityReviews(qualityReport(), agents);
+  report.detailSections[0].columns = ["項目", "現状", "対応"];
+  report.detailSections[0].rows = [
+    ["営業時間", "17:00-23:00"], // missing trailing cell -> padded with ""
+    ["定休日", "日曜", "公式確認", ""], // trailing blank cell -> trimmed
+    [], // empty row -> removed
+  ];
+  report.detailSections[1].columns = [];
+  report.detailSections[1].rows = [[""]]; // blank table -> cleared
+  const rawText = JSON.stringify({ critique: "表の整合性を確認", report });
+  const draft = {
+    version: 1 as const, requiredReportVersion: 3 as const, responseStatus: "completed" as const,
+    text: rawText, toolSources: [evidenceUrl], costId: "cost", responseId: "response",
+  };
+  const result = await finalizeSynthesis(qualityInput, agents, draft);
+  assert.equal(result.synthesisDraft.text, rawText);
+  const saved = JSON.parse(result.report_row.report);
+  assert.deepEqual(saved.detailSections[0].rows, [
+    ["営業時間", "17:00-23:00", ""],
+    ["定休日", "日曜", "公式確認"],
+  ]);
+  assert.deepEqual(saved.detailSections[1].rows, []);
+  assert.equal(saved.qualityGate.tableRecovery.adjustedRows, 4);
+  assert.equal(saved.qualityGate.tableRecovery.additionalGenerations, 0);
+
+  const overflowing = structuredClone(report);
+  overflowing.detailSections[2].columns = ["項目", "現状"];
+  overflowing.detailSections[2].rows = [["コース", "8,000円", "飲み放題付（削ってはならない非空データ）"]];
+  assert.throws(
+    () => parseIntegratedReport(JSON.stringify({ critique: "超過テスト", report: overflowing })),
+    /形式が不完全.*detailSections\[listings\]\.rows\[0\]: 列数\(2\)とセル数\(3\)/,
+  );
 });
