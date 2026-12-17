@@ -294,4 +294,31 @@ Deno.test("structured_v1 safely demotes empty-source positive assertions while s
   ]);
   assert.equal(promptWithDirect.includes(unretrievedMaps), false);
   assert.equal(promptWithDirect.includes(unreadCourse), false);
+
+  // Unverified sub-URLs under an already-selected & recorded store (e.g. Tabelog unread review links)
+  // are safely excluded from sources and strictly demoted in structured_v1, while external unobserved URLs stay rejected.
+  const tabelogRoot = "https://tabelog.com/tokyo/A1304/A130401/13161411/";
+  const unreadReview = tabelogRoot + "dtlrvwlst/B536676048/?lid=unpickup_review";
+  const selectedInput = { ...qualityInput, selectedSites: [{ id: "tabelog", name: "食べログ", url: tabelogRoot }] };
+  const storeAgents = agents.map(a => ({ ...a, sources: [evidenceUrl, tabelogRoot], toolSources: [evidenceUrl, tabelogRoot] }));
+  const storePin = { reviewIndexHash: await reviewIndexHash(storeAgents, true), sourceIndex: [evidenceUrl, tabelogRoot].sort() };
+  const withUnreadReview: any = structuredClone(structuredDoc);
+  withUnreadReview.report.webSources = [{ id: "W1", url: unreadReview }];
+  withUnreadReview.report.claimReviews.Q1 = { decision: "supported", reason: "口コミ抜粋を確認。", sources: ["SRC2", "W1"] };
+  withUnreadReview.report.claimReviews.Q2 = { decision: "supported", reason: "個別口コミのみ引用。", sources: ["W1"] };
+  withUnreadReview.report.researchCoverage.tabelog = { ...withUnreadReview.report.researchCoverage.tabelog, status: "verified", sources: ["SRC2", "W1"] };
+  withUnreadReview.report.keyFindings[0].sources = ["SRC2", "W1"];
+  const reviewRaw = JSON.stringify(withUnreadReview);
+  const reviewRes = await finalizeSynthesis(selectedInput, storeAgents, { ...draft, text: reviewRaw }, storePin);
+  assert.equal(reviewRes.synthesisDraft.text, reviewRaw);
+  assert.ok(!reviewRes.report_row.report_sources.includes(unreadReview));
+  const reviewSaved = JSON.parse(reviewRes.report_row.report);
+  assert.equal(reviewSaved.claimReviews[0].decision, "conditional");
+  assert.deepEqual(reviewSaved.claimReviews[0].sources, [tabelogRoot]);
+  assert.equal(reviewSaved.claimReviews[1].decision, "unverified");
+  assert.deepEqual(reviewSaved.claimReviews[1].sources, []);
+  assert.equal(reviewSaved.researchCoverage.find((c: any) => c.targetId === "tabelog").status, "partial");
+  assert.equal(reviewSaved.keyFindings[0].confidence, "inferred");
+  assert.equal(reviewSaved.qualityGate.unverifiedSelectedSiteSources.distinctExcluded, 1);
+  assert.match(reviewSaved.limitations[0], /未照合出典の分離/);
 });

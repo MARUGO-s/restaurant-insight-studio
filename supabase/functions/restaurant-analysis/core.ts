@@ -1391,6 +1391,147 @@ function demoteEmptySourceAssertions(original: Record<string, any>): { report: R
   return demotions.length ? { report, demotions } : null;
 }
 
+type UnverifiedSelectedSourceAudit = { field: string; index: number; id?: string; excluded: number; retained: number; demotedTo?: string };
+function separateUnverifiedSelectedSiteSources(
+  original: Record<string, any>,
+  input: { storeUrl?: string; selectedSites?: { id: string; url: string }[] },
+  observedSources: string[],
+  recorded: (url: string) => boolean,
+) {
+  const storePrefixes: string[] = [];
+  const addPrefix = (rawUrl: string | undefined) => {
+    if (!rawUrl || typeof rawUrl !== "string") return;
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol !== "https:" || u.username || u.password) return;
+      const basePath = u.pathname.endsWith("/") ? u.pathname : u.pathname + "/";
+      const prefix = u.origin + basePath;
+      // Require that this exact selected store root was actually observed in the run.
+      if (observedSources.some(obs => {
+        try {
+          const o = new URL(obs);
+          return o.origin === u.origin && (o.pathname === u.pathname || o.pathname.startsWith(basePath));
+        } catch { return false; }
+      })) {
+        storePrefixes.push(prefix);
+      }
+    } catch { /* ignore invalid URL */ }
+  };
+  addPrefix(input.storeUrl);
+  for (const site of input.selectedSites ?? []) addPrefix(site?.url);
+  if (!storePrefixes.length) return null;
+
+  const isSelectedStoreSubUrl = (url: string) => {
+    if (recorded(url)) return false;
+    try {
+      const u = new URL(url);
+      if (u.protocol !== "https:" || u.username || u.password) return false;
+      const normalized = u.origin + u.pathname;
+      return storePrefixes.some(prefix => normalized.startsWith(prefix));
+    } catch { return false; }
+  };
+
+  const report = structuredClone(original);
+  const excludedSet = new Set<string>();
+  const changes: UnverifiedSelectedSourceAudit[] = [];
+  const hasText = (v: unknown): v is string => typeof v === "string" && !!v.trim();
+  const note = "一部出典は取得記録と照合できなかったため出典から除外し、当該ページのみに基づく記述は未確認として扱います。";
+
+  const splitSources = (row: Record<string, any>) => {
+    if (!Array.isArray(row?.sources) || !row.sources.every(hasText)) return null;
+    const removable = row.sources.filter((u: string) => isSelectedStoreSubUrl(u));
+    if (!removable.length) return null;
+    // Only act if no other non-removable unrecorded URL remains on this row.
+    const retained = row.sources.filter((u: string) => !isSelectedStoreSubUrl(u));
+    if (retained.some((u: string) => !recorded(u))) return null;
+    return { removable, retained };
+  };
+
+  if (Array.isArray(report.claimReviews)) {
+    for (const [index, row] of report.claimReviews.entries()) {
+      const split = splitSources(row);
+      if (!split || !hasText(row.reason)) continue;
+      for (const u of split.removable) excludedSet.add(u);
+      row.sources = split.retained;
+      let demotedTo: string | undefined;
+      if (row.decision === "supported") {
+        row.decision = split.retained.length ? "conditional" : "unverified";
+        demotedTo = row.decision;
+      } else if (row.decision === "conditional" && !split.retained.length) {
+        row.decision = "unverified";
+        demotedTo = "unverified";
+      }
+      row.reason = note + " " + row.reason;
+      changes.push({ field: "claimReviews", index, excluded: split.removable.length, retained: split.retained.length, ...(demotedTo ? { demotedTo } : {}) });
+    }
+  }
+  if (Array.isArray(report.keyFindings)) {
+    for (const [index, finding] of report.keyFindings.entries()) {
+      const split = splitSources(finding);
+      if (!split) continue;
+      for (const u of split.removable) excludedSet.add(u);
+      finding.sources = split.retained;
+      let demotedTo: string | undefined;
+      if (finding.confidence === "confirmed") {
+        finding.confidence = split.retained.length ? "inferred" : "unverified";
+        demotedTo = finding.confidence;
+      }
+      changes.push({ field: "keyFindings", index, ...(hasText(finding.id) ? { id: finding.id } : {}), excluded: split.removable.length, retained: split.retained.length, ...(demotedTo ? { demotedTo } : {}) });
+    }
+  }
+  if (Array.isArray(report.researchCoverage)) {
+    for (const [index, row] of report.researchCoverage.entries()) {
+      const split = splitSources(row);
+      if (!split || !hasText(row.limitation)) continue;
+      for (const u of split.removable) excludedSet.add(u);
+      row.sources = split.retained;
+      let demotedTo: string | undefined;
+      if (row.status === "verified") {
+        row.status = "partial";
+        demotedTo = "partial";
+      }
+      row.limitation = note + " " + row.limitation;
+      changes.push({ field: "researchCoverage", index, ...(hasText(row.targetId) ? { id: row.targetId } : {}), excluded: split.removable.length, retained: split.retained.length, ...(demotedTo ? { demotedTo } : {}) });
+    }
+  }
+  if (Array.isArray(report.productReviews)) {
+    for (const [index, row] of report.productReviews.entries()) {
+      const split = splitSources(row);
+      const correctedUnverified = row?.status === "corrected" && typeof row?.corrected?.source === "string" && isSelectedStoreSubUrl(row.corrected.source);
+      if (!split && !correctedUnverified) continue;
+      if (!hasText(row.reason)) continue;
+      if (split) {
+        for (const u of split.removable) excludedSet.add(u);
+        row.sources = split.retained;
+      }
+      if (correctedUnverified) excludedSet.add(row.corrected.source);
+      let demotedTo: string | undefined;
+      if (correctedUnverified || (["confirmed", "corrected"].includes(row.status) && !row.sources.length)) {
+        row.status = "unverified";
+        delete row.corrected;
+        demotedTo = "unverified";
+      }
+      row.reason = note + " " + row.reason;
+      changes.push({ field: "productReviews", index, ...(hasText(row.id) ? { id: row.id } : {}), excluded: split?.removable.length ?? 1, retained: Array.isArray(row.sources) ? row.sources.length : 0, ...(demotedTo ? { demotedTo } : {}) });
+    }
+  }
+  if (Array.isArray(report.detailSections)) {
+    for (const [index, section] of report.detailSections.entries()) {
+      const split = splitSources(section);
+      if (!split || !hasText(section.body)) continue;
+      for (const u of split.removable) excludedSet.add(u);
+      section.sources = split.retained;
+      section.body = note + "\n" + section.body;
+      changes.push({ field: "detailSections", index, ...(hasText(section.id) ? { id: section.id } : {}), excluded: split.removable.length, retained: split.retained.length });
+    }
+  }
+  if (!changes.length) return null;
+  if (Array.isArray(report.limitations)) {
+    report.limitations.unshift(`未照合出典の分離　選択店舗配下の${excludedSet.size}件のURLは取得記録と照合できず、出典から除外しました。当該ページのみに基づく記述は未確認として扱います。`);
+  }
+  return { report, audit: { version: 1, additionalGenerations: 0, distinctExcluded: excludedSet.size, changes } };
+}
+
 async function finalizeSynthesis(input: any, agents: Agent[], integrated: SynthesisDraft,
   savedOutput: any = {}, checkpoint?: MeterContext["checkpoint"], priorLookup?: PriorLookup) {
   if (input?.mode === "merge") return finalizeMerge(input, agents, integrated);
@@ -1550,6 +1691,11 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
     ? separateSupplementarySources(report, agents.flatMap(a => a.menuInventory ?? []), recorded, canonicalSource)
     : null;
   if (supplementary) report = supplementary.report;
+  const unverifiedSelected = parsed.wireFormat === "structured_v1" && integrated.requiredReportVersion === 3
+    && unrecorded.some(url => !recorded(url))
+    ? separateUnverifiedSelectedSiteSources(report, input, observedSources, recorded)
+    : null;
+  if (unverifiedSelected) report = unverifiedSelected.report;
   let reviewedInventory: ReturnType<typeof validateReportIntegrity> | undefined;
   const quotationRecovery = integrated.requiredReportVersion === 3
     ? recoverClaimQuotations(report, agents, { allowMinorSlip: parsed.wireFormat === "structured_v1" })
@@ -1608,6 +1754,7 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   if (official) qualityGate.gnaviOfficial = { url: official.url, root: official.root, title: official.title,
     retrievedAt: official.retrievedAt, additionalGenerations: 0 };
   if (supplementary) qualityGate.supplementarySources = supplementary.audit;
+  if (unverifiedSelected) qualityGate.unverifiedSelectedSiteSources = { ...unverifiedSelected.audit, originalSha256: originalHash, contentPreserved: true };
   if (menus.length) qualityGate.menuVerification = { version: 1, additionalGenerations: 0, pages: directPageReceipts(menus) };
   if (grouped?.groups.length) qualityGate.consolidatedReviews = { version: 1, additionalGenerations: 0,
     originalSha256: originalHash, groups: grouped.groups };
@@ -1629,7 +1776,7 @@ async function finalizeSynthesis(input: any, agents: Agent[], integrated: Synthe
   if (courseDetailVerification.length) qualityGate.courseDetailVerification = {
     pages: courseDetailVerification.map(({ text: _text, ...receipt }) => receipt), additionalGenerations: 0,
   };
-  const sourceRecovery = { version: 1, status: menus.length || supplementary || emptySourceDemotion || official || corrections || references.length || publicPages.length || courseDetailVerification.length || hpPages.length || planAliases.length ? "recovered" : "unchanged", originalSha256: originalHash,
+  const sourceRecovery = { version: 1, status: menus.length || supplementary || unverifiedSelected || emptySourceDemotion || official || corrections || references.length || publicPages.length || courseDetailVerification.length || hpPages.length || planAliases.length ? "recovered" : "unchanged", originalSha256: originalHash,
     costId: integrated.costId, additionalGenerations: 0, corrections: corrections?.corrections ?? [], checkedAt: qualityGate.checkedAt };
   if (corrections) qualityGate.sourceRecovery = { version: 1, correctedLinks: corrections.corrections.length, contentPreserved: true, additionalGenerations: 0 };
   const productInventory = reviewedInventory?.productInventory ?? agents.flatMap(agent => agent.menuInventory ?? []);

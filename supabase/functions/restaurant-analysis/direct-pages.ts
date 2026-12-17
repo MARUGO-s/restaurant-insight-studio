@@ -615,12 +615,14 @@ export function linkedPageTargets(missing: string[], observed: string[], selecte
     if (known.has(url)) continue;
     for (const rule of linkedStores) {
       const parentUrl = rule.root.exec(url)?.[1];
-      if (!parentUrl || !known.has(parentUrl) || !rule.detail.test(url.slice(parentUrl.length))) continue;
+      if (!parentUrl || !rule.detail.test(url.slice(parentUrl.length))) continue;
+      const observedRoots = new Set(observed.map(value => rule.root.exec(value)?.[1]).filter((value): value is string => !!value));
+      if (!observedRoots.has(parentUrl)) continue;
       const site = selectedSites.find(site => site.id === rule.id);
       if (!site) continue;
       if (site.url) {
         if (httpsUrl(site.url)?.href !== site.url || rule.root.exec(site.url)?.[1] !== parentUrl) continue;
-      } else if (!compactShopName(storeName) || observed.some(value => value !== parentUrl && rule.root.exec(value)?.[1] === value)) {
+      } else if (!compactShopName(storeName) || observedRoots.size !== 1) {
         // Search results can include competitors. Without an explicit shop URL,
         // require a unique recorded root and verify the shop name on that page.
         continue;

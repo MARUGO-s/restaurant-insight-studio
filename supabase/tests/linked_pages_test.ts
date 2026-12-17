@@ -87,6 +87,12 @@ Deno.test("Hotpepper store detail tabs (drink, food, lunch, map) verify from the
     linkedPageTargets([hpDrink, hpFood, hpOther, hpRoot + "reserve/"], [hpRoot], selected, "マルゴ"),
     [{ parentUrl: hpRoot, url: hpDrink }, { parentUrl: hpRoot, url: hpFood }],
   );
+  // Query-tagged or subpage observed URLs on the same store root also authorize 1-hop verification of sibling detail tabs.
+  const gnaviSeat = gnavi + "equipment/seat/";
+  assert.deepEqual(
+    linkedPageTargets([gnaviSeat], [gnavi + "?gaphoto=0033_1", gnavi + "menu1/"], [{ id: "gurunavi", url: gnavi }], "クラウディア2"),
+    [{ parentUrl: gnavi, url: gnaviSeat }],
+  );
   // Also supports unselected URL when unique recorded root matches .shopNameKana
   const targetsNoUrl = linkedPageTargets([hpDrink], [hpRoot], [{ id: "hotpepper", url: "" }], "マルゴ");
   assert.deepEqual(targetsNoUrl, [{ parentUrl: hpRoot, url: hpDrink, expectedName: "マルゴ" }]);
