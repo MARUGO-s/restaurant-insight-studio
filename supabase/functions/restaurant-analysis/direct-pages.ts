@@ -7,7 +7,7 @@ export type DirectPageReceipt = {
   kind: DirectPageKind;
   url: string;
   status: "retrieved" | "unavailable" | "search_only";
-  method?: "browser";
+  method?: "browser" | "firecrawl";
   title?: string;
   retrievedAt?: string;
   reason?: string;
@@ -17,6 +17,7 @@ export type DirectPage = DirectPageReceipt & { text?: string; courseDetailUrls?:
 type BrowserRunConfig = { accountId: string; token: string; beforeDispatch: () => Promise<void> };
 type BrowserTiming = { now: () => number; sleep: (milliseconds: number) => Promise<void> };
 type BrowserRateLimit = { waitMs: number; reason: string };
+type FirecrawlFallback = (url: string, timeoutMs: number, deadline: number, now: () => number) => Promise<{ url: string; html: string } | null>;
 
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
@@ -347,7 +348,7 @@ async function renderPage(page: DirectPage, get: typeof fetch, config: BrowserRu
 
 export async function loadDirectPages(
   storeUrl: string, selectedSites: { id: string; url: string }[], get: typeof fetch = fetch, saved: DirectPage[] = [],
-  renderer?: BrowserRunConfig, timing = browserTiming,
+  renderer?: BrowserRunConfig, timing = browserTiming, firecrawl?: FirecrawlFallback,
 ) {
   const deadline = timing.now() + PAGE_COLLECTION_BUDGET_MS;
   const official = httpsUrl(storeUrl);
@@ -412,7 +413,67 @@ export async function loadDirectPages(
     details[failedDetail] = checked;
   }
   await browserFallbacks(mapsPages);
+  // Keep the existing routes and their time budget first. Recover at most one
+  // existing allowlisted target, and only when there is time left for it.
+  const remaining = Math.floor(deadline - timing.now());
+  if (firecrawl && remaining >= 5_000 && !saved.some(page => page.method === "firecrawl" && page.status === "retrieved")) {
+    const index = ["tabelog-courses", "official"].map(kind => basePages.findIndex(page =>
+      page.kind === kind && page.status === "unavailable")).find(i => i >= 0);
+    if (index !== undefined) {
+      const page = basePages[index];
+      const initial = new URL(page.url);
+      const result = await firecrawl(initial.href, Math.min(10_000, remaining), deadline, timing.now);
+      const final = result && httpsUrl(result.url);
+      if (result && final && samePage(page.kind, initial, final)) {
+        final.hash = "";
+        try {
+          const { capture, urls } = courseLinkCollector(page.kind, final);
+          const excerpt = extractDirectPage(page.kind, result.html, final.href, capture);
+          if (excerpt) {
+            const courseDetailUrls = urls();
+            basePages[index] = { kind: page.kind, url: final.href, status: "retrieved", method: "firecrawl",
+              retrievedAt: new Date().toISOString(), ...excerpt, ...(courseDetailUrls.length ? { courseDetailUrls } : {}) };
+          }
+        } catch {
+          // An extractor failure is not evidence; keep the original receipt for Gemini.
+        }
+      }
+    }
+  }
   return [...basePages, ...mapsPages, ...details.filter((page) => page.status === "retrieved")];
+}
+
+export async function requestFirecrawlPage(url: string, key: string, timeoutMs: number, signal: AbortSignal) {
+  let httpStatus: number | undefined;
+  try {
+    const response = await fetch("https://api.firecrawl.dev/v2/scrape", {
+      method: "POST", redirect: "error", signal,
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ url, formats: ["rawHtml"], proxy: "basic", parsers: [], maxAge: 0, storeInCache: false, timeout: timeoutMs }),
+    });
+    httpStatus = response.status;
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!/^application\/json(?:\s*;|$)/i.test(contentType)) {
+      discardBody(response);
+      return { status: response.ok ? "unknown" : "failed", httpStatus, credits: null, page: null };
+    }
+    const result = JSON.parse(await readBoundedText(response, contentType));
+    const { data } = result ?? {};
+    const meta = data?.metadata;
+    const count = meta?.creditsUsed;
+    const credits = Number.isSafeInteger(count) && count >= 0 ? count as number : null;
+    const status = response.ok && result?.success === true ? "succeeded" : "failed";
+    const source = typeof meta?.sourceURL === "string" ? httpsUrl(meta.sourceURL) : null;
+    const final = typeof meta?.url === "string" ? httpsUrl(meta.url) : null;
+    const page = status === "succeeded" && source?.href === url && final
+      && Number.isInteger(meta.statusCode) && meta.statusCode >= 200 && meta.statusCode < 300
+      && typeof meta.contentType === "string" && /^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/i.test(meta.contentType)
+      && typeof data.rawHtml === "string" && data.rawHtml.trim()
+      ? { url: final.href, html: data.rawHtml } : null;
+    return { status, httpStatus, credits, page };
+  } catch {
+    return { status: "unknown", httpStatus, credits: null, page: null };
+  }
 }
 
 function createBrowserFallbacks(get: typeof fetch, renderer: BrowserRunConfig | undefined, deadline: number, timing: BrowserTiming) {

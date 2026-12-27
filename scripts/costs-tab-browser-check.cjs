@@ -164,11 +164,26 @@ async function main() {
     nextCosts = {data:{error:'fixture read failed'},status:503}; await verify({data:true}); await page.getByRole('alert').waitFor();
     assert.equal(await page.locator('.cost-metrics').count(),0); nextCosts = {data:{costs:[]}};
     await button('料金履歴を再読み込み').click(); await page.getByText('API呼び出しの記録はまだありません。').waitFor();
+    const runId = randomUUID();
+    const creditRow = credits => ({ ...event('v2/scrape'), run_id:runId, provider:'Firecrawl', operation:'firecrawl_scrape',
+      list_price_usd:null, usage:{firecrawl_credits:credits} });
+    await costsNav.click(); await locked();
+    nextCosts = {data:{costs:[creditRow(1), creditRow(null)]}};
+    await verify({data:true});
+    const creditCard = page.locator('.cost-metrics article').filter({hasText:'今月のFirecrawl使用量'});
+    await creditCard.getByText('1クレジット',{exact:true}).waitFor();
+    assert.match(await creditCard.innerText(),/使用量未確認 1件を除く/);
+    assert.match(await page.locator('.cost-run-breakdown').innerText(),/Firecrawl ページ取得: 1クレジット/);
+    assert.equal(await page.locator('.cost-event-price').getByText('使用量未確認',{exact:true}).count(),1);
+    for (const width of [1366,390]) {
+      await page.setViewportSize({width,height:900});
+      const box = await creditCard.boundingBox(); assert.ok(box && box.x >= 0 && box.x + box.width <= width, `credit summary at ${width}px`);
+    }
     // A browser may freeze, rather than unmount, a document on navigation (BFCache).
     await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true})));
     await locked(); assert.equal(await page.locator('.cost-metrics').count(),0);
     assert.deepEqual(errors, []);
-    console.log('PASS: offline login/poll/question/delete, masked RPC gate, wrong/error/cancel/valid, reentry/reload, late approvals and costs, switch/logout, read retry; no external traffic');
+    console.log('PASS: offline login/poll/question/delete, masked RPC gate, wrong/error/cancel/valid, reentry/reload, late approvals and costs, switch/logout, read retry, Firecrawl credit rows and responsive summary; no external traffic');
   } finally { await browser.close(); }
 }
 main().catch(e => { console.error(e); process.exitCode = 1; });

@@ -11,7 +11,7 @@ import { consolidateUnverified } from "./repeated-unverified.ts";
 import { recoverClaimQuotations } from "./claim-quotation-recovery.ts";
 import { recoverReviewJson } from "./review-json-recovery.ts";
 import { synthesisSchema, mergeSchema, decodeStructuredReport, STRUCTURED_REPORT_INSTRUCTIONS, STRUCTURED_MERGE_INSTRUCTIONS } from "./synthesis-schema.ts";
-import { type DirectPage, directPageEvidence, pageEvidenceJson, directPageReceipts, loadDirectPages, checkTabelogMenus, tabelogCourseReceiptPath, tabelogTargets, verifyTabelogCourseSources, type CoursePage, MAX_HOTPEPPER_COURSES, hotpepperTargets, readHotpepperListing, verifyHotpepperCourses, legacyPageTargets, verifyLegacyPages, linkedPageTargets, verifyLinkedPages } from "./direct-pages.ts";
+import { type DirectPage, directPageEvidence, pageEvidenceJson, directPageReceipts, loadDirectPages, requestFirecrawlPage, checkTabelogMenus, tabelogCourseReceiptPath, tabelogTargets, verifyTabelogCourseSources, type CoursePage, MAX_HOTPEPPER_COURSES, hotpepperTargets, readHotpepperListing, verifyHotpepperCourses, legacyPageTargets, verifyLegacyPages, linkedPageTargets, verifyLinkedPages } from "./direct-pages.ts";
 import { googleMapsPlacePath } from "./google-maps-profile.ts";
 import { issueQuestionShare } from "./question-share-issuance.mjs";
 import { newReportShareToken } from "../_shared/report-share-token.ts";
@@ -296,6 +296,11 @@ const pricingAsOf = () => new Date().toISOString().slice(0, 10);
 const asCount = (value: unknown): number | null => typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : null;
 
 function readUsage(provider: string, model: string, data: any, pricingDate = pricingAsOf(), googleSearchEnabled = false) {
+  if (provider === "Firecrawl") {
+    const count = data?.credits;
+    const credits = typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : null;
+    return { measurementStatus: credits === null ? "unknown" : "complete", usage: { firecrawl_credits: credits }, rates: {}, cost: null as number | null };
+  }
   const usage = provider === "Google Gemini" ? data?.usageMetadata : data?.usage;
   if (!usage || typeof usage !== "object") return { measurementStatus: "unknown", usage: {}, rates: {}, cost: null as number | null };
   let inputTokens: number | null = null, cachedInputTokens = 0, cacheWriteTokens = 0, outputTokens: number | null = null;
@@ -369,7 +374,7 @@ function readUsage(provider: string, model: string, data: any, pricingDate = pri
   return { measurementStatus: cost === null ? "partial" : "complete", usage: normalized, rates, cost };
 }
 
-async function saveCost(context: MeterContext, id: string, provider: string, model: string, requestStatus: string, data: any, metadata: Record<string, unknown>, insert = false) {
+async function saveCost(context: MeterContext, id: string, provider: string, model: string, requestStatus: string, data: any, metadata: Record<string, unknown>, insert = false, signal?: AbortSignal) {
   const pricingDate = pricingAsOf();
   const calculated = readUsage(provider, model, data, pricingDate, metadata.google_search_enabled === true);
   const row = {
@@ -378,15 +383,16 @@ async function saveCost(context: MeterContext, id: string, provider: string, mod
     operation: context.operation, provider, model, request_status: requestStatus,
     measurement_status: requestStatus === "unknown" ? "unknown" : calculated.measurementStatus,
     usage: calculated.usage, rates: calculated.rates,
-    list_price_usd: requestStatus === "unknown" ? null : calculated.cost ??
+    list_price_usd: requestStatus === "unknown" || provider === "Firecrawl" ? null : calculated.cost ??
       (requestStatus === "failed" && [400, 401, 403, 404, 422, 429].includes(Number(metadata.http_status)) ? 0 : null),
     pricing_as_of: pricingDate, request_metadata: metadata,
   };
   // The initial links are immutable. Deletion can detach them while a provider is
   // answering; restoring those foreign keys would lose the final metering update.
   const { user_id: _user, run_id: _run, report_id: _report, job_id: _job, ...measurement } = row;
-  const { error } = insert ? await context.costDb.from("restaurant_insight_cost_events").insert({ id, ...row })
-    : await context.costDb.from("restaurant_insight_cost_events").update(measurement).eq("id", id).eq("user_id", context.userId);
+  const write = insert ? context.costDb.from("restaurant_insight_cost_events").insert({ id, ...row })
+    : context.costDb.from("restaurant_insight_cost_events").update(measurement).eq("id", id).eq("user_id", context.userId);
+  const { error } = await (signal ? write.abortSignal(signal) : write);
   if (error) throw new Error(`API利用量を保存できませんでした: ${clean(error.message, 180)}`);
 }
 
@@ -1028,8 +1034,9 @@ const SELECTED_MERGE = "merge_selected_hermes_v1";
 const SELECTED_REQUEST_FIELDS = new Set(["action", "reportIds", "hermesReportIds", "confirmMixedStores", "storeName", "storeUrl", "groupName", "selectedSites"]);
 const JOB_LABELS: Record<string, string> = { market: "市場・競合調査", gourmet: "グルメ媒体調査", social_recent: "X調査・最近の体験", social_history: "X調査・過去との比較", synthesis: "反証・総合レポート", merge_reports: "レポートの統合", [SELECTED_MERGE]: "選択したHermes週次原本との統合" };
 const serviceDb = () => createClient(env("SUPABASE_URL"), env("SUPABASE_SERVICE_ROLE_KEY"), { auth: { persistSession: false, autoRefreshToken: false } });
-const rpc = async (db: any, name: string, args: Record<string, unknown> = {}) => {
-  const { data, error } = await db.rpc(name, args);
+const rpc = async (db: any, name: string, args: Record<string, unknown> = {}, signal?: AbortSignal) => {
+  const request = db.rpc(name, args);
+  const { data, error } = await (signal ? request.abortSignal(signal) : request);
   if (error) throw new Error(clean(error.message, 500));
   return data;
 };
@@ -1258,6 +1265,55 @@ async function savedSynthesis(meter: MeterContext, saved: any): Promise<Synthesi
   }
   return null;
 }
+function firecrawlPilot(meter: MeterContext, leaseToken: string) {
+  const key = env("RESTAURANT_FIRECRAWL_PILOT_ENABLED") === "true" ? env("FIRECRAWL_API_KEY").trim() : "";
+  if (!key) return undefined;
+  return async (url: string, timeoutMs: number, deadline: number, now: () => number) => {
+    const stopAt = Math.min(deadline, now() + timeoutMs);
+    if (stopAt - now() < 1_000) return null;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const expired = () => signal.aborted || now() >= stopAt;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<null>(resolve => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, Math.ceil(stopAt - now()));
+    });
+    try {
+      // Stop waiting even if the transport ignores abort. Guard every stage
+      // so a late response cannot start another provider or ledger request.
+      return await Promise.race([limit, (async () => {
+        if (expired()) return null;
+        // The lease-bound, atomic reservation permits one send even across restarts.
+        const costId = await rpc(meter.costDb, "restaurant_insight_reserve_firecrawl", {
+          p_job_id: meter.jobId, p_lease_token: leaseToken,
+        }, signal);
+        if (expired() || typeof costId !== "string" || !costId) return null;
+        const remaining = Math.floor(stopAt - now());
+        if (remaining < 1_000) {
+          if (!expired()) await saveCost(meter, costId, "Firecrawl", "v2/scrape", "failed", { credits: 0 },
+            { request_phase: "not_sent" }, false, signal);
+          return null;
+        }
+        const result = await requestFirecrawlPage(url, key, remaining, signal);
+        if (expired()) return null;
+        await saveCost(meter, costId, "Firecrawl", "v2/scrape", result.status, { credits: result.credits }, {
+          request_phase: result.status === "unknown" ? "sent" : "finished",
+          ...(result.httpStatus === undefined ? {} : { http_status: result.httpStatus }),
+        }, false, signal);
+        return expired() ? null : result.page;
+      })()]);
+    } catch {
+      // Never repeat an uncertain debit or interrupt the search fallback.
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
 function browserRenderer(checkpoint: MeterContext["checkpoint"]) {
   return checkpoint && {
     accountId: env("RESTAURANT_BROWSER_ACCOUNT_ID"), token: env("RESTAURANT_BROWSER_API_TOKEN"),
@@ -2538,7 +2594,8 @@ async function executeJob(db: any, job: any, run: any) {
       output = await specialistResult(job, specialist, async () => {
         if (job.job_key === "market") return await openaiResearch("market", prompts.market + previous, specialist);
         const previousPages = Array.isArray(job.output?.directPages) ? job.output.directPages : [];
-        const directPages = await loadDirectPages(run.input.storeUrl, run.input.selectedSites, fetch, previousPages, browserRenderer(specialist.checkpoint));
+        const directPages = await loadDirectPages(run.input.storeUrl, run.input.selectedSites, fetch, previousPages,
+          browserRenderer(specialist.checkpoint), undefined, firecrawlPilot(meter("firecrawl_scrape"), job.lease_token));
         await specialist.checkpoint!({ directPages });
         return await geminiResearch(prompts.gourmet + previous, specialist, directPages);
       });

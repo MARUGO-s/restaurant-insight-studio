@@ -29,7 +29,7 @@ type DirectPageReceipt = {
   kind: "official" | "tabelog-store" | "tabelog-courses" | "tabelog-course-detail" | "google-maps";
   url: string;
   status: "retrieved" | "unavailable" | "search_only";
-  method?: "browser";
+  method?: "browser" | "firecrawl";
   retrievedAt?: string;
   reason?: string;
   truncated?: boolean;
@@ -232,17 +232,27 @@ function DirectPageStatus({ pages }: { pages?: DirectPageReceipt[] }) {
     <ul>{pages.map((page) => <li key={`${page.kind}:${page.url}`}>
       {page.url.startsWith("https://") ? <a href={page.url} target="_blank" rel="noreferrer">{labels[page.kind]} ↗</a> : <span>{labels[page.kind]}</span>}
       <span>{page.status === "retrieved"
-        ? `${page.kind === "google-maps" ? "店名・住所を取得" : page.truncated ? "本文を一部取得" : "本文を取得"}${page.method === "browser" ? "（ブラウザー）" : ""}`
+        ? `${page.kind === "google-maps" ? "店名・住所を取得" : page.truncated ? "本文を一部取得" : "本文を取得"}${page.method === "browser" ? "（ブラウザー）" : page.method === "firecrawl" ? "（Firecrawl）" : ""}`
         : page.status === "unavailable" ? "本文を取得できず、検索で補足" : "検索で確認"}</span>
       {page.retrievedAt && <time dateTime={page.retrievedAt}>{dateLabel(page.retrievedAt)}</time>}
       {page.reason && <span className="direct-page-reason">{page.reason}</span>}
     </li>)}</ul>
   </section>;
 }
-const sumPrices = (events: CostEvent[]) => events.reduce((sum, event) => sum + (event.list_price_usd ?? 0), 0);
-const operationNames: Record<string, string> = { market_research: "市場・競合調査", gourmet_research: "グルメ媒体調査", gourmet_fallback_research: "グルメ媒体調査（過去の代替AI）", social_research: "X・SNS調査", social_recent: "Xの直近の声", social_history: "Xの過去の傾向・反証", fact_check: "反証・確認", synthesis: "レポート統合", fact_check_synthesis: "反証・統合", report_merge: "レポート統合", followup_question: "レポートへの質問", provider_diagnostic: "Gemini接続確認" };
+const isFirecrawl = (event: CostEvent) => event.provider === "Firecrawl";
+const sumPrices = (events: CostEvent[]) => events.reduce((sum, event) => sum + (isFirecrawl(event) ? 0 : event.list_price_usd ?? 0), 0);
+const operationNames: Record<string, string> = { market_research: "市場・競合調査", gourmet_research: "グルメ媒体調査", gourmet_fallback_research: "グルメ媒体調査（過去の代替AI）", social_research: "X・SNS調査", social_recent: "Xの直近の声", social_history: "Xの過去の傾向・反証", fact_check: "反証・確認", synthesis: "レポート統合", fact_check_synthesis: "反証・統合", report_merge: "レポート統合", followup_question: "レポートへの質問", provider_diagnostic: "Gemini接続確認", firecrawl_scrape: "Firecrawl ページ取得" };
+function firecrawlCredits(event: CostEvent) {
+  const count = event.usage?.firecrawl_credits;
+  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+function costValueLabel(event: CostEvent) {
+  if (!isFirecrawl(event)) return formatYenEstimate(event.list_price_usd);
+  const credits = firecrawlCredits(event);
+  return credits === null ? "使用量未確認" : `${credits.toLocaleString()}クレジット`;
+}
 function costRunItemLabel(event: CostEvent) {
-  return [operationNames[event.operation] ?? event.operation, event.model].filter(Boolean).join(" ");
+  return [operationNames[event.operation] ?? event.operation, !isFirecrawl(event) && event.model].filter(Boolean).join(" ");
 }
 
 function RunProgress({ run, state, polling, retrying, busy, notice, onRetry, onRegenerate, onCheck, onClose, stopping, onStop }: { stopping: boolean; onStop: () => void; run: ActiveRun; state: RunState | null; polling: boolean; retrying: boolean; busy: boolean; notice: string; onRetry: () => void; onRegenerate: () => void; onCheck: () => void; onClose: () => void }) {
@@ -304,7 +314,10 @@ function CostPage({ reports, costs, loading, error, onRefresh }: { reports: Repo
   const monthTotal = sumPrices(thisMonth);
   const analysisRuns = new Set(thisMonth.filter((event) => event.run_id).map((event) => event.run_id)).size;
   const questionTotal = sumPrices(thisMonth.filter((event) => event.operation === "followup_question"));
-  const incompleteCount = thisMonth.filter((event) => event.list_price_usd == null).length;
+  const incompleteCount = thisMonth.filter((event) => !isFirecrawl(event) && event.list_price_usd == null).length;
+  const firecrawlMonth = thisMonth.filter(isFirecrawl).map(firecrawlCredits);
+  const firecrawlKnown = firecrawlMonth.filter((value): value is number => value !== null);
+  const firecrawlUnknown = firecrawlMonth.length - firecrawlKnown.length;
   const byRun = new Map<string, CostEvent[]>();
   for (const event of costs) if (event.run_id) byRun.set(event.run_id, [...(byRun.get(event.run_id) ?? []), event]);
   const reportByRun = new Map(reports.filter((report) => report.runId).map((report) => [report.runId!, report]));
@@ -318,22 +331,27 @@ function CostPage({ reports, costs, loading, error, onRefresh }: { reports: Repo
     return [u.input_tokens != null && `入力 ${u.input_tokens.toLocaleString()} tok`, u.output_tokens != null && `出力 ${u.output_tokens.toLocaleString()} tok`, (u.web_search_calls ?? 0) > 0 && `Web検索 ${u.web_search_calls}回`, showGoogleSearchCount && `Google検索 ${googleSearchCount}件`, (u.x_posts_fetched ?? 0) > 0 && `X投稿 ${u.x_posts_fetched}件`, (u.x_users_fetched ?? 0) > 0 && `Xプロフィール ${u.x_users_fetched}件`].filter(Boolean).join(" · ") || "最終利用量の記録なし";
   };
   return <section className="cost-page">
-    <div className="cost-page-heading"><div><span className="eyebrow">API USAGE & COST</span><h2>API料金・利用量</h2><p>AIのAPI応答ごとに、返却されたトークン数と検索件数から費用を積算します。</p></div><span className="cost-currency">円換算 · 標準料金</span></div>
+    <div className="cost-page-heading"><div><span className="eyebrow">API USAGE & COST</span><h2>API料金・利用量</h2><p>AIの標準料金と、Firecrawlが返したクレジット数を別々に表示します。</p></div><span className="cost-currency">円換算 · 標準料金</span></div>
     <div className="cost-disclosure"><b>実測利用量と公式標準単価から積算した参考金額です。</b><span>換算は1ドル＝{usdJpyReference.yenPerDollar}円を使用しています。<a href={usdJpyReference.source} target="_blank" rel="noreferrer">日本銀行の中心相場（{usdJpyReference.date}）</a></span><span>無料枠、契約割引、税、決済時の為替レートや手数料、プロバイダー側の後日調整は含みません。通信中断、利用量の不足、単価未登録の呼び出しは「料金未確定」として理由を表示します。料金記録の導入前に実行した過去の分析は利用量を遡って取得できないため、ここには表示されません。</span></div>
     {error && <div className="error-banner">{error}</div>}
     {incompleteCount > 0 && <div className="run-connection-notice"><p>未確定分は、完了した調査とは別の試行を含みます。再確認ではxAIの保存済み応答を最大4件取得し、新しい調査は開始しません。再確認の間隔は5分です。取得できない分は合計に含めません。</p><button type="button" className="run-check-button" disabled={loading} onClick={() => { void onRefresh(true); }}>{loading ? "確認しています…" : "未確定分を再確認"}</button></div>}
     <GeminiConnectionCheck onRefresh={onRefresh}/>
-    <div className="cost-metrics"><article className="panel"><span>今月の標準料金積算</span><b>{formatYenEstimate(monthTotal)}</b><small>{incompleteCount ? `料金未確定 ${incompleteCount}件を除く` : "APIの返却値を記録済み"}</small></article><article className="panel"><span>分析実行数</span><b>{analysisRuns.toLocaleString()}回</b><small>失敗した実行も含む・現在表示できる履歴</small></article><article className="panel"><span>質問への回答</span><b>{formatYenEstimate(questionTotal)}</b><small>今月のレポート質問分</small></article></div>
+    <div className="cost-metrics"><article className="panel"><span>今月の標準料金積算</span><b>{formatYenEstimate(monthTotal)}</b><small>{incompleteCount ? `料金未確定 ${incompleteCount}件を除く` : "APIの返却値を記録済み"}</small></article><article className="panel"><span>分析実行数</span><b>{analysisRuns.toLocaleString()}回</b><small>失敗した実行も含む・現在表示できる履歴</small></article><article className="panel"><span>質問への回答</span><b>{formatYenEstimate(questionTotal)}</b><small>今月のレポート質問分</small></article><article className="panel"><span>今月のFirecrawl使用量</span><b>{firecrawlKnown.length ? `${firecrawlKnown.reduce((sum, value) => sum + value, 0).toLocaleString()}クレジット` : firecrawlUnknown ? "使用量未確認" : "記録なし"}</b><small>{firecrawlUnknown ? `使用量未確認 ${firecrawlUnknown}件${firecrawlKnown.length ? "を除く" : ""}` : "表示対象の履歴内・円換算なし"}</small></article></div>
     <article className="panel cost-section"><header><div><span className="panel-kicker">ANALYSIS RUNS</span><h3>1回ごとの分析費用</h3></div></header>
       {loading ? <p className="muted">利用量を読み込んでいます…</p> : !analysisRows.length ? <p className="muted">費用記録はまだありません。次回の分析実行から、AIごとの利用量を記録します。</p> : <div className="cost-run-list">{analysisRows.map(([runId, events]) => {
-        const report = reportByRun.get(runId); const known = events.every((event) => event.list_price_usd != null); const total = sumPrices(events);
+        const report = reportByRun.get(runId); const priced = events.filter(event => !isFirecrawl(event));
+        const known = priced.every((event) => event.list_price_usd != null); const total = sumPrices(priced);
         const providers = [...new Set(events.map((event) => event.provider))];
         const archived = events.find((event) => event.report_name);
-        return <article className="cost-run" key={runId}><div className="cost-run-head"><div><b>{report?.storeName ?? archived?.report_name ?? "レポート未作成の分析"}{events.some((event) => event.report_deleted_at) ? "（レポート削除済み）" : report?.deletedAt ? "（ゴミ箱）" : ""}</b><small>{dateLabel(events[0]?.created_at ?? "")} · {providers.join(" / ")}</small></div><strong>{known ? formatYenEstimate(total) : `判明分 ${formatYenEstimate(total)} + 未算定`}</strong></div><div className="cost-run-breakdown">{events.map((event) => <span key={event.id}>{costRunItemLabel(event)}: {formatYenEstimate(event.list_price_usd)}</span>)}</div></article>;
+        return <article className="cost-run" key={runId}><div className="cost-run-head"><div><b>{report?.storeName ?? archived?.report_name ?? "レポート未作成の分析"}{events.some((event) => event.report_deleted_at) ? "（レポート削除済み）" : report?.deletedAt ? "（ゴミ箱）" : ""}</b><small>{dateLabel(events[0]?.created_at ?? "")} · {providers.join(" / ")}</small></div><strong>{!priced.length ? "円換算対象なし" : known ? formatYenEstimate(total) : `判明分 ${formatYenEstimate(total)} + 未算定`}</strong></div><div className="cost-run-breakdown">{events.map((event) => <span key={event.id}>{costRunItemLabel(event)}: {costValueLabel(event)}</span>)}</div></article>;
       })}</div>}
     </article>
     <article className="panel cost-section"><header><div><span className="panel-kicker">REQUEST LEDGER</span><h3>API呼び出し明細</h3></div></header>
-      {!recentEvents.length ? <p className="muted">API呼び出しの記録はまだありません。</p> : <div className="cost-event-list">{recentEvents.map((event) => <div className="cost-event" key={event.id}><div className="cost-event-main"><b>{operationNames[event.operation] ?? event.operation}</b><small>{event.provider} · {event.model} · {dateLabel(event.created_at)}{event.attempt_number ? ` · 試行${event.attempt_number}回目` : ""}</small><small>{usageSummary(event)}</small>{event.request_metadata?.research_mode && <small>{event.request_metadata.research_mode === "incremental" ? "前回の根拠を保持して差分を調査" : event.request_metadata.full_fallback_reason ? "品質確認のため全範囲を再調査" : "全範囲を調査"}</small>}{costExplanation(event).reason && <small>{costExplanation(event).reason}</small>}{event.request_metadata?.transport_error && <details className="provider-error-disclosure"><summary>中断理由の詳細</summary><p>{event.request_metadata.transport_error}</p></details>}{event.request_metadata?.provider_error && <details className="provider-error-disclosure"><summary>提供元が返したエラーの詳細</summary><ProviderErrorDetails error={event.request_metadata.provider_error}/></details>}</div><div className="cost-event-price"><b>{formatYenEstimate(event.list_price_usd)}</b><small>{costExplanation(event).label} · 単価 {event.pricing_as_of}</small></div></div>)}</div>}
+      {!recentEvents.length ? <p className="muted">API呼び出しの記録はまだありません。</p> : <div className="cost-event-list">{recentEvents.map((event) => {
+        const firecrawl = isFirecrawl(event);
+        const explanation = firecrawl ? null : costExplanation(event);
+        return <div className="cost-event" key={event.id}><div className="cost-event-main"><b>{operationNames[event.operation] ?? event.operation}</b><small>{event.provider} · {event.model} · {dateLabel(event.created_at)}{event.attempt_number ? ` · 試行${event.attempt_number}回目` : ""}</small>{!firecrawl && <small>{usageSummary(event)}</small>}{event.request_metadata?.research_mode && <small>{event.request_metadata.research_mode === "incremental" ? "前回の根拠を保持して差分を調査" : event.request_metadata.full_fallback_reason ? "品質確認のため全範囲を再調査" : "全範囲を調査"}</small>}{explanation?.reason && <small>{explanation.reason}</small>}{event.request_metadata?.transport_error && <details className="provider-error-disclosure"><summary>中断理由の詳細</summary><p>{event.request_metadata.transport_error}</p></details>}{event.request_metadata?.provider_error && <details className="provider-error-disclosure"><summary>提供元が返したエラーの詳細</summary><ProviderErrorDetails error={event.request_metadata.provider_error}/></details>}</div><div className="cost-event-price"><b>{costValueLabel(event)}</b><small>{firecrawl ? "円換算なし" : `${explanation?.label} · 単価 ${event.pricing_as_of}`}</small></div></div>;
+      })}</div>}
     </article>
     <article className="panel cost-section"><header><div><span className="panel-kicker">PRICE SOURCES</span><h3>単価の参照先</h3></div></header><div className="cost-sources"><a href="https://developers.openai.com/api/docs/pricing" target="_blank" rel="noreferrer">OpenAI API料金 ↗</a><a href="https://ai.google.dev/gemini-api/docs/pricing" target="_blank" rel="noreferrer">Gemini API料金 ↗</a><a href="https://docs.x.ai/developers/pricing" target="_blank" rel="noreferrer">xAI API料金 ↗</a><a href="https://docs.x.ai/developers/tools/x-search" target="_blank" rel="noreferrer">xAI X Search料金 ↗</a></div></article>
   </section>;
