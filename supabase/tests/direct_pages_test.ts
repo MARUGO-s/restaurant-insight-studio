@@ -1,6 +1,8 @@
 import { strict as assert } from "node:assert";
+import { createClient } from "npm:@supabase/supabase-js@2.116.0";
+import { load } from "npm:cheerio@1.1.2/slim";
 import { geminiResearch, buildResearchPrompts, buildSynthesisPrompt, executeJob } from "../functions/restaurant-analysis/core.ts";
-import { directPageEvidence, directPageReceipts, loadDirectPages, verifyTabelogCourseSources } from "../functions/restaurant-analysis/direct-pages.ts";
+import { directPageEvidence, directPageReceipts, loadDirectPages, requestFirecrawlPage, verifyTabelogCourseSources } from "../functions/restaurant-analysis/direct-pages.ts";
 import { MAPS_ADDRESS_SELECTOR, MAPS_NAME_SELECTOR } from "../functions/restaurant-analysis/google-maps-profile.ts";
 
 const officialUrl = "https://www.bistro-cavacava.com/";
@@ -29,6 +31,75 @@ function officialPage() {
     <script>本文として渡さないスクリプト</script>
   </main>`, "ビストロ サヴァサヴァ公式");
 }
+
+Deno.test("Firecrawl scrape bypasses the cache and does not store the result", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: unknown[] = [];
+  try {
+    globalThis.fetch = async (_target, init) => {
+      const { maxAge, storeInCache } = JSON.parse(String(init?.body));
+      requests.push({ maxAge, storeInCache });
+      return Response.json({ success: false });
+    };
+    await requestFirecrawlPage(officialUrl, "fixture", 1_000, new AbortController().signal);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.deepEqual(requests, [{ maxAge: 0, storeInCache: false }]);
+});
+
+Deno.test("Firecrawl pilot chooses one unavailable page after existing retrieval and reuses receipts", async () => {
+  const direct = directFetch({ [courseDetailUrl]: courseDetailPage });
+  const targets: string[] = [];
+  const pilot = async (url: string) => {
+    targets.push(url);
+    return { url, html: await coursesPage([courseDetailUrl, "https://tabelog.com/tokyo/A1309/A130903/19999999/party/266358552"]).text() };
+  };
+  const pages = await loadDirectPages(officialUrl, selectedTabelog, direct.get, [], undefined, undefined, pilot);
+  assert.deepEqual(targets, [courseUrl]);
+  const page = pages.find(p => p.kind === "tabelog-courses");
+  assert.equal(page?.method, "firecrawl");
+  assert.match(page?.text ?? "", /8,800円/);
+  assert.ok(page?.retrievedAt && page.url === courseUrl);
+  assert.deepEqual(direct.calls.filter(url => url.includes("/party/") && url !== courseUrl), [courseDetailUrl]);
+  const detail = pages.find(p => p.kind === "tabelog-course-detail");
+  assert.match(detail?.text ?? "", /詳細ページ専用の記録/);
+  assert.equal(detail?.method, undefined);
+  const blocked = async () => { throw new Error("unexpected Firecrawl request"); };
+  const reused = await loadDirectPages(officialUrl, selectedTabelog, direct.get,
+    [...pages.filter(p => p.kind !== "official"), { kind: "official", url: officialUrl, status: "retrieved", text: "確認済み" }],
+    undefined, undefined, blocked);
+  assert.deepEqual(reused.find(p => p.kind === "tabelog-courses"), page);
+});
+
+Deno.test("Firecrawl course detail prefetch skips dispatch after the page collection deadline", async () => {
+  const direct = directFetch({ [courseDetailUrl]: courseDetailPage });
+  let now = 1000;
+  const pages = await loadDirectPages(officialUrl, selectedTabelog, direct.get, [], undefined,
+    { now: () => now, sleep: () => Promise.resolve() }, async (url, _timeout, deadline) => {
+      now = deadline;
+      return { url, html: await coursesPage([courseDetailUrl]).text() };
+    });
+  assert.equal(pages.some(p => p.kind === "tabelog-course-detail"), false);
+  assert.equal(direct.calls.includes(courseDetailUrl), false);
+});
+
+Deno.test("Firecrawl pilot never handles unregistered, successful, or off-scope pages", async () => {
+  const direct = directFetch({ [officialUrl]: officialPage });
+  const blocked = async () => { throw new Error("unexpected Firecrawl request"); };
+  await loadDirectPages(officialUrl, [{ id: "google_maps", url: mapsUrl }], direct.get, [], undefined, undefined, blocked);
+  await loadDirectPages("https://unregistered.invalid/", [], direct.get, [], undefined, undefined, blocked);
+});
+
+Deno.test("Firecrawl pilot preserves unavailable status on mismatched page or missing content", async () => {
+  const direct = directFetch({});
+  const html = await officialPage().text();
+  for (const result of [null, { url: "https://other.invalid/", html }, { url: officialUrl, html: "<title>Just a moment</title>" }]) {
+    const [page] = await loadDirectPages(officialUrl, [], direct.get, [], undefined, undefined, async () => result);
+    assert.equal(page.status, "unavailable");
+    assert.equal(page.text, undefined);
+  }
+});
 
 function storefrontPage() {
   return htmlResponse(`<table>
@@ -699,6 +770,208 @@ function gourmetDatabase() {
     },
   };
   return { db, checkpoints, outputs, costReservations };
+}
+
+for (const phase of ["reservation", "scrape", "settlement"] as const) {
+  Deno.test(`Firecrawl deadline during ${phase} lets the gourmet worker finish without late work`, async () => {
+    const settings = { FIRECRAWL_API_KEY: "fixture", RESTAURANT_FIRECRAWL_PILOT_ENABLED: "true",
+      RESTAURANT_BROWSER_ACCOUNT_ID: "", RESTAURANT_BROWSER_API_TOKEN: "", GEMINI_API_KEY: "fixture" };
+    const previousEnv = Object.keys(settings).map(key => [key, Deno.env.get(key)] as const);
+    const originalFetch = globalThis.fetch, originalSetTimeout = globalThis.setTimeout;
+    const direct = directFetch({});
+    const release = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const { db, checkpoints, outputs } = gourmetDatabase();
+    const costId = "774f8b85-e6bc-4d2e-9bf7-85a933edb517";
+    let phaseSignal: AbortSignal | null | undefined;
+    let runDeadline: (() => void) | undefined;
+    let worker: Promise<void> | undefined;
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const hold = async (name: string, init?: RequestInit) => {
+      events.push(name);
+      if (name === phase) {
+        phaseSignal = init?.signal;
+        entered.resolve();
+        // Deliberately ignore abort, as a stuck transport or late response can.
+        await release.promise;
+      }
+    };
+    const sdk = createClient("https://postgrest.invalid", "fixture-role", {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: async (target, init) => {
+        const path = new URL(String(target)).pathname;
+        if (path.endsWith("/rpc/restaurant_insight_reserve_firecrawl") && init?.method === "POST") {
+          await hold("reservation", init);
+          return Response.json(costId);
+        }
+        assert.equal(path, "/rest/v1/restaurant_insight_cost_events");
+        assert.equal(init?.method, "PATCH");
+        await hold("settlement", init);
+        return new Response(null, { status: 204 });
+      } },
+    });
+    const workerDb = {
+      ...db,
+      rpc(method: string, args: Record<string, unknown>) {
+        return method === "restaurant_insight_reserve_firecrawl" ? sdk.rpc(method, args) : db.rpc(method, args);
+      },
+      from(table: string) {
+        return { ...db.from(table), update: (row: any) => row.provider === "Firecrawl"
+          ? sdk.from(table).update(row) : db.from(table).update() };
+      },
+    };
+    try {
+      for (const [key, value] of Object.entries(settings)) Deno.env.set(key, value);
+      globalThis.setTimeout = ((callback: () => void, delay?: number) => {
+        if (delay !== undefined && delay >= 9_990 && delay <= 10_000) {
+          runDeadline = callback;
+          // Give production a real timer handle so its cleanup still runs.
+          return originalSetTimeout(callback, 10_000);
+        }
+        return originalSetTimeout(callback, delay);
+      }) as typeof setTimeout;
+      globalThis.fetch = async (target, init) => {
+        const hostname = new URL(String(target)).hostname;
+        if (hostname === "api.firecrawl.dev") {
+          await hold("scrape", init);
+          return Response.json({ success: true, data: { rawHtml: await officialPage().text(), metadata: {
+            url: officialUrl, sourceURL: officialUrl, statusCode: 200, contentType: "text/html", creditsUsed: 1,
+          } } });
+        }
+        if (hostname !== "generativelanguage.googleapis.com") return direct.get(target, init);
+        events.push("gemini");
+        return Response.json({ candidates: [{ content: { parts: [{ text: "媒体調査完了\n<MENU_INVENTORY>[]</MENU_INVENTORY>" }] },
+          finishReason: "STOP" }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20 } });
+      };
+      worker = executeJob(workerDb, { id: "job", job_key: "gourmet", lease_token: "lease", attempts: 1, output: {} },
+        { id: "run", user_id: "owner", input: { storeName: "BistroCAVACAVA", storeUrl: officialUrl, selectedSites: [] } });
+      await Promise.race([entered.promise, worker.then(() => assert.fail(`worker finished before ${phase} started`))]);
+      runDeadline?.();
+      const finished = await Promise.race([
+        worker.then(() => true), new Promise<boolean>(resolve => { watchdog = originalSetTimeout(() => resolve(false), 150); }),
+      ]);
+      assert.equal(finished, true, `gourmet worker blocked by a late ${phase} response`);
+      assert.equal(phaseSignal?.aborted, true, `deadline must abort the ${phase} fetch`);
+      assert.equal(outputs[0].p_error, null);
+      const receipt = checkpoints.find(row => row.p_output.directPages)?.p_output.directPages[0];
+      assert.equal(receipt.status, "unavailable");
+      assert.equal(receipt.text, undefined);
+    } finally {
+      clearTimeout(watchdog);
+      release.resolve();
+      await worker;
+      // Drain the late response through the SDK and worker continuations.
+      await new Promise(resolve => originalSetTimeout(resolve, 0));
+      globalThis.fetch = originalFetch;
+      globalThis.setTimeout = originalSetTimeout;
+      for (const [key, value] of previousEnv) value === undefined ? Deno.env.delete(key) : Deno.env.set(key, value);
+    }
+    const phases = ["reservation", "scrape", "settlement"];
+    assert.deepEqual(events, [...phases.slice(0, phases.indexOf(phase) + 1), "gemini"]);
+  });
+}
+
+for (const mode of ["measured", "no count", "transport unknown", "settlement failed", "extractor exception", "retry", "disabled", "no key"] as const) {
+  Deno.test(`Firecrawl worker ${mode}: metering and evidence`, async () => {
+    const previousFetch = globalThis.fetch;
+    const settings = { FIRECRAWL_API_KEY: mode === "no key" ? " " : "fixture", RESTAURANT_FIRECRAWL_PILOT_ENABLED: mode === "disabled" ? "false" : "true",
+      RESTAURANT_BROWSER_ACCOUNT_ID: "", RESTAURANT_BROWSER_API_TOKEN: "", GEMINI_API_KEY: "fixture" };
+    const previousEnv = Object.keys(settings).map(key => [key, Deno.env.get(key)] as const);
+    const { db, checkpoints, outputs } = gourmetDatabase();
+    const dispatches: string[] = [], measurements: any[] = [];
+    const costId = "774f8b85-e6bc-4d2e-9bf7-85a933edb517";
+    const workerDb = {
+      ...db,
+      rpc(method: string, args: unknown) {
+        if (method !== "restaurant_insight_reserve_firecrawl") return db.rpc(method, args);
+        return { abortSignal: async () => {
+          assert.deepEqual(args, { p_job_id: "job", p_lease_token: "lease" });
+          dispatches.push("reserve");
+          return { data: mode === "retry" ? null : costId, error: null };
+        } };
+      },
+      from(table: string) {
+        return { ...db.from(table), update: (row: any) => row.provider !== "Firecrawl" ? db.from(table).update() :
+          ({ eq: (field: string, id: string) => ({ eq: (ownerField: string, owner: string) => ({ abortSignal: async () => {
+            assert.equal(field, "id");
+            assert.equal(id, costId);
+            assert.equal(ownerField, "user_id");
+            assert.equal(owner, "owner");
+            measurements.push(row);
+            return { error: mode === "settlement failed" ? { message: "unavailable" } : null };
+          } }) }) }) };
+      },
+    };
+    const direct = directFetch({});
+    const extractorTitle = "Firecrawl extractor fault fixture";
+    const cheerio = Object.getPrototypeOf(load("").fn);
+    const originalText = cheerio.text as () => string;
+    let extractorFaults = 0;
+    try {
+      for (const [key, value] of Object.entries(settings)) Deno.env.set(key, value);
+      if (mode === "extractor exception") {
+        cheerio.text = function () {
+          const text = originalText.call(this);
+          if (text === extractorTitle) {
+            extractorFaults++;
+            throw new Error("injected Cheerio extraction failure");
+          }
+          return text;
+        };
+      }
+      globalThis.fetch = async (target, init) => {
+        const url = new URL(String(target));
+        if (url.hostname === "api.firecrawl.dev") {
+          dispatches.push("fetch");
+          assert.equal(url.href, "https://api.firecrawl.dev/v2/scrape");
+          assert.equal(init?.redirect, "error");
+          const body = JSON.parse(String(init?.body));
+          assert.equal(body.url, officialUrl);
+          assert.deepEqual(body.formats, ["rawHtml"]);
+          assert.deepEqual(body.parsers, []);
+          assert.equal(body.proxy, "basic");
+          assert.equal(new Headers(init?.headers).has("cookie"), false);
+          if (mode === "transport unknown") throw new TypeError("test transport drop");
+          const html = mode === "extractor exception" ? htmlResponse("", extractorTitle) : officialPage();
+          return Response.json({ success: true, data: { rawHtml: await html.text(), metadata: {
+            url: officialUrl, sourceURL: officialUrl, statusCode: 200, contentType: "text/html; charset=utf-8",
+            ...(mode === "no count" ? {} : { creditsUsed: 1 }),
+          } } });
+        }
+        if (url.hostname !== "generativelanguage.googleapis.com") return direct.get(target, init);
+        dispatches.push("gemini");
+        return Response.json({ candidates: [{ content: { parts: [{ text: "媒体調査完了\n<MENU_INVENTORY>[]</MENU_INVENTORY>" }] },
+          finishReason: "STOP" }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20 } });
+      };
+      await executeJob(workerDb, { id: "job", job_key: "gourmet", lease_token: "lease", attempts: 1, output: {} },
+        { id: "run", user_id: "owner", input: { storeName: "BistroCAVACAVA", storeUrl: officialUrl, selectedSites: [] } });
+      const enabled = mode !== "disabled" && mode !== "no key";
+      const sent = enabled && mode !== "retry";
+      if (mode === "extractor exception") assert.equal(extractorFaults, 1);
+      assert.deepEqual(dispatches, !enabled ? ["gemini"] : sent ? ["reserve", "fetch", "gemini"] : ["reserve", "gemini"]);
+      assert.equal(outputs[0].p_error, null);
+      const page = checkpoints.find(row => row.p_output.directPages)?.p_output.directPages[0];
+      const isEvidence = mode === "measured" || mode === "no count";
+      assert.equal(page.status, isEvidence ? "retrieved" : "unavailable");
+      if (isEvidence) assert.equal(page.method, "firecrawl");
+      else {
+        assert.equal(page.method, undefined);
+        assert.equal(page.text, undefined);
+        assert.equal(page.reason, "ページがHTTP 404を返しました");
+      }
+      assert.equal(measurements.length, sent ? 1 : 0);
+      if (sent) {
+        assert.equal(measurements[0].usage.firecrawl_credits, mode === "no count" || mode === "transport unknown" ? null : 1);
+        assert.equal(measurements[0].list_price_usd, null);
+        assert.equal(measurements[0].request_status, mode === "transport unknown" ? "unknown" : "succeeded");
+      }
+    } finally {
+      if (mode === "extractor exception") cheerio.text = originalText;
+      globalThis.fetch = previousFetch;
+      for (const [key, value] of previousEnv) value === undefined ? Deno.env.delete(key) : Deno.env.set(key, value);
+    }
+  });
 }
 
 Deno.test("the gourmet worker supplies original page text to Gemini and preserves verified direct sources for synthesis", async () => {

@@ -115,6 +115,18 @@ try {
   assertMonthlyTotal([unpriced], "0.00円", "料金未確定 1件を除く");
   assertMonthlyTotal([zeroSearch, unpriced, priorMonth], "6.34円", "料金未確定 1件を除く");
 
+  const firecrawl = (id, credits, extra = {}) => ({ ...zeroSearch, id, run_id: "test-run", provider: "Firecrawl",
+    model: "v2/scrape", operation: "firecrawl_scrape", list_price_usd: null, usage: { firecrawl_credits: credits }, ...extra });
+  const withCredits = [firecrawl("measured", 3), firecrawl("zero", 0), firecrawl("unknown", null, { request_status: "unknown" }),
+    firecrawl("previous-month", 6, { created_at: priorMonth.created_at }), { ...zeroSearch, run_id: "test-run" }];
+  const creditPage = renderCosts(withCredits);
+  assert.match(creditPage, /<span>今月のFirecrawl使用量<\/span><b>3クレジット<\/b><small>使用量未確認 1件を除く<\/small>/);
+  assert.match(creditPage, /Firecrawl ページ取得: 3クレジット/);
+  assert.match(creditPage, /Firecrawl ページ取得: 0クレジット/);
+  assert.match(creditPage, /Firecrawl ページ取得: 使用量未確認/);
+  assert.match(creditPage, /<strong>6\.34円<\/strong>/);
+  assertMonthlyTotal(withCredits, "6.34円", "APIの返却値を記録済み");
+
   const summary = renderCosts([
     { ...zeroSearch, run_id: "test-run" },
     { ...unpriced, run_id: "test-run" },
