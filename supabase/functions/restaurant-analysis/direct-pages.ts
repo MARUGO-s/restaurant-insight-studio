@@ -437,6 +437,11 @@ export async function loadDirectPages(
         } catch {
           // An extractor failure is not evidence; keep the original receipt for Gemini.
         }
+        if (index === courseList && basePages[index].status === "retrieved") {
+          // This list was unavailable during the first pass. Use only the
+          // existing same-store direct prefetch and its remaining time budget.
+          details.push(...await prefetch(basePages[index]));
+        }
       }
     }
   }

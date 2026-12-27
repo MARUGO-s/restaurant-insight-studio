@@ -49,11 +49,11 @@ Deno.test("Firecrawl scrape bypasses the cache and does not store the result", a
 });
 
 Deno.test("Firecrawl pilot chooses one unavailable page after existing retrieval and reuses receipts", async () => {
-  const direct = directFetch({});
+  const direct = directFetch({ [courseDetailUrl]: courseDetailPage });
   const targets: string[] = [];
   const pilot = async (url: string) => {
     targets.push(url);
-    return { url, html: await coursesPage().text() };
+    return { url, html: await coursesPage([courseDetailUrl, "https://tabelog.com/tokyo/A1309/A130903/19999999/party/266358552"]).text() };
   };
   const pages = await loadDirectPages(officialUrl, selectedTabelog, direct.get, [], undefined, undefined, pilot);
   assert.deepEqual(targets, [courseUrl]);
@@ -61,11 +61,27 @@ Deno.test("Firecrawl pilot chooses one unavailable page after existing retrieval
   assert.equal(page?.method, "firecrawl");
   assert.match(page?.text ?? "", /8,800円/);
   assert.ok(page?.retrievedAt && page.url === courseUrl);
+  assert.deepEqual(direct.calls.filter(url => url.includes("/party/") && url !== courseUrl), [courseDetailUrl]);
+  const detail = pages.find(p => p.kind === "tabelog-course-detail");
+  assert.match(detail?.text ?? "", /詳細ページ専用の記録/);
+  assert.equal(detail?.method, undefined);
   const blocked = async () => { throw new Error("unexpected Firecrawl request"); };
   const reused = await loadDirectPages(officialUrl, selectedTabelog, direct.get,
     [...pages.filter(p => p.kind !== "official"), { kind: "official", url: officialUrl, status: "retrieved", text: "確認済み" }],
     undefined, undefined, blocked);
   assert.deepEqual(reused.find(p => p.kind === "tabelog-courses"), page);
+});
+
+Deno.test("Firecrawl course detail prefetch skips dispatch after the page collection deadline", async () => {
+  const direct = directFetch({ [courseDetailUrl]: courseDetailPage });
+  let now = 1000;
+  const pages = await loadDirectPages(officialUrl, selectedTabelog, direct.get, [], undefined,
+    { now: () => now, sleep: () => Promise.resolve() }, async (url, _timeout, deadline) => {
+      now = deadline;
+      return { url, html: await coursesPage([courseDetailUrl]).text() };
+    });
+  assert.equal(pages.some(p => p.kind === "tabelog-course-detail"), false);
+  assert.equal(direct.calls.includes(courseDetailUrl), false);
 });
 
 Deno.test("Firecrawl pilot never handles unregistered, successful, or off-scope pages", async () => {
